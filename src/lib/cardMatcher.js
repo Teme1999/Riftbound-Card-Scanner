@@ -7,6 +7,7 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import { loadMatcherDatabase, saveMatcherDatabase } from './indexedDB.js';
 import { isDesktopRuntime, resolveAppUrl } from './runtime.js';
 import { describeFeatures, compareFeatures } from './cardSimilarity.js';
+import { summarizeScanSetCoverage } from './scanSets.js';
 import { areaColorGrid } from './cardFeatures.js';
 import { describeLocalArtwork, compareLocalArtwork, compareAlignedArtwork, artworkDetailScore } from './localArtwork.js';
 
@@ -16,31 +17,6 @@ const debugLog = (...args) => {
   if (isDevelopment) {
     console.log(...args);
   }
-};
-
-const summarizeMatcherSets = (cards = []) => {
-  const bySet = new Map();
-
-  for (const card of cards) {
-    const setCode = String(card?.set || '').trim().toUpperCase();
-    if (!setCode || bySet.has(setCode)) continue;
-
-    const setName = String(card?.setName || '').trim();
-    bySet.set(setCode, {
-      value: setCode,
-      label: setName ? `${setCode} · ${setName}` : setCode,
-    });
-  }
-
-  const labels = [...bySet.values()]
-    .sort((left, right) => left.value.localeCompare(right.value))
-    .map((entry) => entry.label);
-
-  return {
-    count: labels.length,
-    fullLabel: labels.length > 0 ? labels.join(', ') : 'No sets loaded',
-    label: labels.length > 0 ? labels.slice(0, 6).join(', ') : 'No sets loaded',
-  };
 };
 
 // Artwork crop region (portrait card) — excludes frame, name bar, text/stats
@@ -112,13 +88,72 @@ export function filterCardsBySet(cards, setFilter) {
   return cards.filter((card) => selectedSetLookup.has(String(card.set || '').toUpperCase()));
 }
 
+// Validate the original values before Float32Array can coerce invalid JSON
+// (e.g. null or numeric strings) into apparently valid feature samples.
+function normalizeDatabase(database) {
+  const { gridSize, cards } = database || {};
+  if (!Number.isSafeInteger(gridSize) || gridSize < 3 || !Array.isArray(cards) || !cards.length) {
+    throw new Error('Invalid card-hashes.json grid size or empty card list.');
+  }
+  const size = gridSize * gridSize * 3;
+  const ids = new Set();
+  const normalized = cards.map((card, index) => {
+    if (typeof card?.id !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,159}$/i.test(card.id) || ids.has(card.id)) {
+      throw new Error('Invalid or duplicate card ID at row ' + (index + 1) + '.');
+    }
+    ids.add(card.id);
+    if (typeof card.name !== 'string' || !card.name.trim() || typeof card.set !== 'string' || !card.set.trim() ||
+      ['code', 'collectorNumber', 'rarity', 'type', 'imageUrl'].some(key => card[key] != null && typeof card[key] !== 'string')) {
+      throw new Error('Invalid metadata for card ' + card.id + '.');
+    }
+    const { f, featureStats, localArtwork, broadArtwork, ...metadata } = card;
+    if ((!Array.isArray(f) && !(f instanceof Float32Array)) || f.length !== size) {
+      throw new Error('Wrong feature vector size for card ' + card.id + '.');
+    }
+    for (let i = 0; i < size; i++) {
+      if (!Number.isFinite(f[i]) || f[i] < 0 || f[i] > 1) {
+        throw new Error('Invalid feature sample for card ' + card.id + '.');
+      }
+    }
+    // Drop descriptors from earlier desktop snapshots. They are derived from f.
+    return { ...metadata, f: f instanceof Float32Array ? f : new Float32Array(f) };
+  });
+  return { gridSize, cards: normalized };
+}
+
+// Desktop updates contain only new cards and repaired image references.
+export function mergeCardDatabases(existing, update) {
+  if (existing.gridSize !== update?.gridSize) {
+    throw new Error('Card database update uses an incompatible feature grid.');
+  }
+  if (Array.isArray(update.cards) && update.cards.length === 0) return null;
+  const additions = normalizeDatabase(update);
+  const byId = new Map(existing.cards.map(card => [card.id, card]));
+  for (const card of additions.cards) {
+    const current = byId.get(card.id);
+    byId.set(card.id, current ? { ...current, imageUrl: card.imageUrl, f: card.f } : card);
+  }
+  return { gridSize: existing.gridSize, cards: [...byId.values()] };
+}
+
 // Supplement an imported database after an app update, preserving newer local
 // records and image paths. Different feature grids cannot be mixed.
 export function supplementWithBundledCards(local, bundled) {
   if (local.gridSize !== bundled.gridSize) return local;
-  const ids = new Set(local.cards.map((card) => card.id));
-  const missing = bundled.cards.filter((card) => !ids.has(card.id));
-  return missing.length ? { ...local, cards: [...local.cards, ...missing] } : local;
+  const remaining = new Map(bundled.cards.map(card => [card.id, card]));
+  let refreshed = false;
+  const cards = local.cards.map(card => {
+    const packaged = remaining.get(card.id);
+    remaining.delete(card.id);
+    // HTTP gallery references resolve to the *bundled* WebP. Refresh its
+    // feature grid with the image, without replacing imported metadata or
+    // the features of locally downloaded images.
+    if (!packaged || !/^https?:/i.test(card.imageUrl) ||
+        !/^https?:/i.test(packaged.imageUrl) || card.imageUrl === packaged.imageUrl) return card;
+    refreshed = true;
+    return { ...card, imageUrl: packaged.imageUrl, f: packaged.f };
+  });
+  return refreshed || remaining.size ? { ...local, cards: [...cards, ...remaining.values()] } : local;
 }
 
 class CardMatcher {
@@ -129,7 +164,7 @@ class CardMatcher {
     this._tmpCanvas = null;
     this.databaseSource = 'bundled';
     this.databaseUpdatedAt = null;
-    this.databaseSetCoverage = summarizeMatcherSets();
+    this.databaseSetCoverage = summarizeScanSetCoverage();
   }
 
   async initialize() {
@@ -137,46 +172,53 @@ class CardMatcher {
     this.cards = [];
     this.databaseSource = 'bundled';
     this.databaseUpdatedAt = null;
-    this.databaseSetCoverage = summarizeMatcherSets();
+    this.databaseSetCoverage = summarizeScanSetCoverage();
 
-    let localDatabase = null;
-    try {
-      localDatabase = await loadMatcherDatabase();
-      if (localDatabase) {
-        this._applyDatabase(localDatabase.database);
-        this.databaseSource = 'local';
-        this.databaseUpdatedAt = localDatabase.updatedAt || null;
-        debugLog(`[CardMatcher] Loaded ${this.cards.length} cards from local database (${this.gridSize}x${this.gridSize} grid)`);
-      }
-    } catch (error) {
-      localDatabase = null;
-      console.warn('[CardMatcher] Could not load local database, falling back to bundled asset:', error);
+    // Read independently, then derive descriptors only once for the final set.
+    const [local, bundled] = await Promise.all([
+      loadMatcherDatabase().then(record => record && {
+        database: normalizeDatabase(record.database), updatedAt: record.updatedAt,
+      }).catch(error => {
+        console.warn('[CardMatcher] Could not load local database:', error);
+        return null;
+      }),
+      fetch(HASHES_URL).then(async response => {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return normalizeDatabase(await response.json());
+      }).catch(error => {
+        console.warn('[CardMatcher] Could not load bundled database:', error);
+        return null;
+      }),
+    ]);
+    if (!local && !bundled) {
+      throw new Error('Missing or invalid card hash database at /card-hashes.json. Import a generated card-hashes.json file from this PC.');
     }
-
-    try {
-      const resp = await fetch(HASHES_URL);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      if (localDatabase) {
-        const supplemented = supplementWithBundledCards(localDatabase.database, data);
-        if (supplemented !== localDatabase.database) {
-          this._applyDatabase(supplemented);
-          const saved = await saveMatcherDatabase(supplemented);
+    const selected = local && bundled
+      ? supplementWithBundledCards(local.database, bundled)
+      : local?.database || bundled;
+    this._applyDatabase(selected);
+    if (local) {
+      this.databaseSource = 'local';
+      this.databaseUpdatedAt = local.updatedAt || null;
+      if (selected !== local.database) {
+        try {
+          const saved = await saveMatcherDatabase(selected);
           this.databaseUpdatedAt = saved.updatedAt || this.databaseUpdatedAt;
+        } catch (error) {
+          console.warn('[CardMatcher] Supplemented cards available for this session only:', error);
         }
-      } else {
-        this._applyDatabase(data);
-        debugLog(`[CardMatcher] Loaded ${this.cards.length} cards from bundled asset (${this.gridSize}x${this.gridSize} grid)`);
       }
-    } catch (error) {
-      // Offline/missing bundles or a full local store must not hide a usable
-      // imported database (including additions already loaded in memory).
-      if (this.ready) {
-        console.warn('[CardMatcher] Could not synchronize bundled cards:', error);
-        return;
-      }
-      throw new Error('Missing card hash database at /card-hashes.json. Use the Update Card Database button to import a generated card-hashes.json file from this PC.');
     }
+  }
+
+  getUpdateRequest() {
+    // Only Windows filesystem paths refer to downloaded cache files. Bundled
+    // gallery URLs and /cards/ paths must never trigger a cache repair.
+    return {
+      gridSize: this.gridSize,
+      existingCardIds: this.cards.map(card => card.id),
+      cachedCardIds: this.cards.filter(card => /^(?:[a-z]:[\\/]|\\\\)/i.test(card.imageUrl)).map(card => card.id),
+    };
   }
 
   _applyDatabase(database) {
@@ -188,16 +230,12 @@ class CardMatcher {
       return { ...card, f, featureStats: describeFeatures(f), localArtwork: describeLocalArtwork(f, this.gridSize),
         broadArtwork: describeLocalArtwork(f,this.gridSize,{radius:Math.max(1,Math.round(this.gridSize/4))}) };
     });
-    this.databaseSetCoverage = summarizeMatcherSets(this.cards);
+    this.databaseSetCoverage = summarizeScanSetCoverage(this.cards);
     this.ready = true;
   }
 
   async setDatabase(database) {
-    const normalized = {
-      gridSize: database.gridSize || this.gridSize,
-      cards: database.cards || [],
-    };
-
+    const normalized = normalizeDatabase(database);
     const savedRecord = await saveMatcherDatabase(normalized);
     this._applyDatabase(normalized);
     this.databaseSource = 'local';
@@ -219,6 +257,15 @@ class CardMatcher {
   rank(cropCanvas, { areaSampling = false, ...options } = {}) {
     if (!this.ready || !this.cards.length) return [];
     return this.rankFeatures(this._computeColorGrid(this._cropArtwork(cropCanvas), { areaSampling }), options);
+  }
+
+  // A set-filtered search and a full-database printing check use exactly the
+  // same pixels. The caller owns this function for one immutable camera crop.
+  createCropRanker(cropCanvas) {
+    if (!this.ready || !this.cards.length) return () => [];
+    const revision = this.revision;
+    const features = this._computeColorGrid(this._cropArtwork(cropCanvas), { areaSampling: true });
+    return options => this.revision === revision ? this.rankFeatures(features, options) : [];
   }
 
   rankFeatures(features, { setFilter, limit = 3, localStructure = false, alignLocal = true, requiredIds = null } = {}) {
@@ -247,6 +294,7 @@ class CardMatcher {
       }
       if (!bestLegacy || scores.similarity > bestLegacy.similarity) { secondLegacy = bestLegacy?.similarity ?? 0; bestLegacy = entry; }
       else secondLegacy = Math.max(secondLegacy, scores.similarity);
+      if (required) continue;
       insert(ranked,entry,candidate=>local?candidate.localStructureSimilarity:candidate.similarity,local?poolLimit:limit);
       if(local)insert(broadRanked,entry,candidate=>candidate.broadStructureSimilarity,poolLimit);
     }

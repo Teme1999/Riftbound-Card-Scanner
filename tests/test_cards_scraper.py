@@ -11,6 +11,18 @@ from PIL import Image
 
 
 class CardImageUpdateTests(unittest.TestCase):
+    def test_gallery_ids_must_fit_a_single_portable_image_filename(self):
+        for value in (None, "", ".", "not a card", "NUL", "con.alt", "a" * 161, "group/card", r"group\card"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                scraper.checked_card_id(value)
+        for value in ("rad-001", "a123.B_2", "RAD-001-167"):
+            self.assertEqual(value, scraper.checked_card_id(value))
+
+    def test_invalid_gallery_id_stops_the_update_before_downloading_images(self):
+        with patch.object(scraper.SESSION, "get") as request, self.assertRaises(ValueError):
+            scraper._download_single_image({"id": "bad/id", "image_url": "new"})
+        request.assert_not_called()
+
     def test_existing_images_survive_a_partial_update_and_failed_cards_retry(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(scraper, 'CARDS_DIR', directory):
             old = pathlib.Path(directory) / 'rad-001.webp'

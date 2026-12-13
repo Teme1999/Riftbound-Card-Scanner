@@ -52,3 +52,17 @@ export function getDetectorLetterbox(sourceWidth, sourceHeight, inputSize, conte
   const newW = Math.round(sourceWidth * scale), newH = Math.round(sourceHeight * scale);
   return { scale, newW, newH, padX: (inputSize - newW) / 2, padY: (inputSize - newH) / 2 };
 }
+
+export function cropCardBox(source, { cx, cy, w, h, angle }) {
+  // Rotate around the predicted centre directly into portrait coordinates.
+  // Avoid a full diagonal-sized intermediate canvas and a second resampling.
+  const portrait = document.createElement('canvas');
+  const swap = w > h;
+  portrait.width = Math.max(1, Math.round(swap ? h : w));
+  portrait.height = Math.max(1, Math.round(swap ? w : h));
+  const ctx = portrait.getContext('2d');
+  ctx.translate(portrait.width / 2, portrait.height / 2);
+  ctx.rotate((swap ? Math.PI / 2 : 0) - angle);
+  ctx.drawImage(source, -cx, -cy);
+  return portrait;
+}

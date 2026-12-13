@@ -1,7 +1,7 @@
 import React from 'react';
 import { Zap, Database, Brain, ScanLine, CheckCircle2, AlertTriangle, RefreshCw, Upload } from 'lucide-react';
 
-export default function LoadingScreen({ progress, stage, error = null, onImportCardDatabase = null,
+export default function LoadingScreen({ progress, stage, error = null, onImportCardDatabase = null, onBackup = null,
   appUpdateState = null, onCheckAppUpdate = null, onInstallAppUpdate = null }) {
   if (error) {
     return (
@@ -36,6 +36,7 @@ export default function LoadingScreen({ progress, stage, error = null, onImportC
             Reload after fixing assets
           </button>
 
+          {onBackup && <button className="btn-ghost mt-3 px-3" onClick={onBackup}>Download JSON backup</button>}
           {onImportCardDatabase && (
             <button
               onClick={onImportCardDatabase}

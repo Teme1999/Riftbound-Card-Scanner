@@ -1,5 +1,6 @@
 import { compareFeatures } from './cardSimilarity.js';
 
+export const MAX_GEOMETRY_GAP_MS = 1000;
 export const VISUAL_PROOF_VERSION = 'orb-homography-v1';
 export const VISUAL_PROOF_LIMITS = Object.freeze({ inliers: 32, ratio: .65, coverage: .20,
   span: .40, error: 1.5, separation: 20, runnerRatio: 2 });
@@ -18,14 +19,29 @@ export function strongVisualGeometry(value) {
   return Boolean((broad || detailed) && value.error <= t.error && value.validProjection === true);
 }
 
+// The matcher replaces its cards array when the database changes. Share each
+// full-database check across camera frames, photo review and the ORB verifier.
+const ambiguityCache = new WeakMap();
+export function printingRivals(card, cards) {
+  if (!card || !cards?.length) return [];
+  let byCard = ambiguityCache.get(cards);
+  if (!byCard) {
+    byCard = new WeakMap();
+    ambiguityCache.set(cards, byCard);
+  }
+  if (!byCard.has(card)) byCard.set(card, visualIdentityAmbiguities(card, cards));
+  return byCard.get(card);
+}
+
 // This is deliberately conservative. A visual match identifies artwork, not a
 // collector printing. Check the FULL database even when a set filter is active.
 export function visualIdentityAmbiguities(card, cards) {
   const name = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-  if (!name(card?.name)) return ['missing-name'];
+  const identity = name(card?.name);
+  if (!identity) return ['missing-name'];
   return cards.filter(other => {
     if (other.id === card.id) return false;
-    if (name(other.name) === name(card.name)) return true;
+    if (name(other.name) === identity) return true;
     if (!card.f?.length || card.f.length !== other.f?.length) return false;
     const similarity = compareFeatures(card.f, other.f, card.featureStats, other.featureStats);
     return similarity.similarity >= .93 && similarity.structureSimilarity >= .90;
@@ -56,10 +72,16 @@ export function hasStrongVisualProof(result) {
 
 // Exactly one follow-up may reuse a detector box. Its identity is recomputed
 // from NEW pixels; scene motion/context changes invalidate the box immediately.
-export function canReuseVisualBox(anchor, frame, { epoch, revision, now } = {}) {
+export function canReuseVisualBox(anchor, frame, { epoch, revision, now, stableRune = false } = {}) {
+  // Cold rune comparisons may outlast the usual 750 ms. Only keep the
+  // coordinates through the existing one-second geometry voting window
+  // if the camera guide still agrees and the new capture itself is recent.
+  const pairedRune = stableRune && anchor?.verifiedRune && now - frame?.capturedAt <= 350 &&
+    frame.capturedAt - anchor.capturedAt <= MAX_GEOMETRY_GAP_MS;
+  const maxAge = stableRune && now - frame?.capturedAt <= 150 ? MAX_GEOMETRY_GAP_MS : 750;
   return Boolean(anchor && frame?.scanMotionContext && !frame.scanCancelled && !frame.scanMoving &&
     anchor.motionContext === frame.scanMotionContext && anchor.motionEpoch === frame.scanMotionEpoch &&
     frame.scanMotionContext.epoch === frame.scanMotionEpoch && anchor.epoch === epoch && anchor.revision === revision &&
     frame.frameId !== anchor.frameId && Number.isFinite(frame.capturedAt) && frame.capturedAt > anchor.capturedAt &&
-    now >= anchor.capturedAt && now - anchor.capturedAt <= 750);
+    now >= frame.capturedAt && (now - anchor.capturedAt <= maxAge || pairedRune));
 }

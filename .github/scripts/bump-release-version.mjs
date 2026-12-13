@@ -7,6 +7,7 @@ const PACKAGE_PATH = path.join(ROOT, 'package.json');
 const PACKAGE_LOCK_PATH = path.join(ROOT, 'package-lock.json');
 const TAURI_CONFIG_PATH = path.join(ROOT, 'src-tauri', 'tauri.conf.json');
 const CARGO_TOML_PATH = path.join(ROOT, 'src-tauri', 'Cargo.toml');
+const CARGO_LOCK_PATH = path.join(ROOT, 'src-tauri', 'Cargo.lock');
 
 function parseArgs(argv) {
   const options = {
@@ -18,7 +19,8 @@ function parseArgs(argv) {
     if (arg.startsWith('--date=')) {
       options.date = arg.slice('--date='.length);
     } else if (arg.startsWith('--index=')) {
-      options.index = Number.parseInt(arg.slice('--index='.length), 10);
+      if (!/^--index=[1-9]\d?$/.test(arg)) throw new Error('Expected --index=1 through --index=99.');
+      options.index = Number(arg.slice('--index='.length));
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -97,11 +99,19 @@ export function buildVersions(dateParts, index) {
 }
 
 function replaceCargoPackageVersion(cargoToml, semver) {
-  const next = cargoToml.replace(/^version = "([^"]+)"$/m, `version = "${semver}"`);
-  if (next === cargoToml) {
+  const packageVersion = /^(\[package\]\r?\nname = "riftbound_scanner"\r?\nversion = ")[^"]+"$/m;
+  if (!packageVersion.test(cargoToml)) {
     throw new Error('Could not find package version in src-tauri/Cargo.toml.');
   }
-  return next;
+  return cargoToml.replace(packageVersion, (_, prefix) => `${prefix}${semver}"`);
+}
+
+function replaceCargoLockVersion(cargoLock, semver) {
+  const packageVersion = /^(\[\[package\]\]\r?\nname = "riftbound_scanner"\r?\nversion = ")[^"]+"$/gm;
+  if (cargoLock.match(packageVersion)?.length !== 1) {
+    throw new Error('Expected exactly one riftbound_scanner package in src-tauri/Cargo.lock.');
+  }
+  return cargoLock.replace(packageVersion, (_, prefix) => `${prefix}${semver}"`);
 }
 
 function main() {
@@ -110,6 +120,7 @@ function main() {
   const packageLock = fs.existsSync(PACKAGE_LOCK_PATH) ? readJson(PACKAGE_LOCK_PATH) : null;
   const tauriConfig = readJson(TAURI_CONFIG_PATH);
   const cargoToml = fs.readFileSync(CARGO_TOML_PATH, 'utf8');
+  const cargoLock = fs.readFileSync(CARGO_LOCK_PATH, 'utf8');
 
   const dateParts = parseDate(options.date);
   const index = nextReleaseIndex(packageJson.releaseVersion, dateParts, options.index);
@@ -148,6 +159,7 @@ function main() {
     },
   };
   const nextCargoToml = replaceCargoPackageVersion(cargoToml, versions.semver);
+  const nextCargoLock = replaceCargoLockVersion(cargoLock, versions.semver);
 
   console.log(`package/version: ${packageJson.version} -> ${versions.semver}`);
   if (packageLock) {
@@ -164,6 +176,7 @@ function main() {
   }
   writeJson(TAURI_CONFIG_PATH, nextTauriConfig);
   fs.writeFileSync(CARGO_TOML_PATH, nextCargoToml);
+  fs.writeFileSync(CARGO_LOCK_PATH, nextCargoLock);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

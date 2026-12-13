@@ -244,8 +244,13 @@ fn fetch_exchange_rates_blocking() -> Result<ExchangeRateInfo, String> {
 async fn update_card_database(
   app: tauri::AppHandle,
   existing_card_ids: Vec<String>,
+  cached_card_ids: Vec<String>,
+  grid_size: usize,
 ) -> Result<String, String> {
-  tauri::async_runtime::spawn_blocking(move || update_card_database_blocking(app, existing_card_ids))
+  if grid_size != GRID_SIZE {
+    return Err(format!("This update requires a {GRID_SIZE}×{GRID_SIZE} card database. The current database was not changed."));
+  }
+  tauri::async_runtime::spawn_blocking(move || update_card_database_blocking(app, existing_card_ids, cached_card_ids))
     .await
     .map_err(|error| format!("Card database update worker failed: {}", error))?
 }
@@ -253,6 +258,7 @@ async fn update_card_database(
 fn update_card_database_blocking(
   app: tauri::AppHandle,
   existing_card_ids: Vec<String>,
+  cached_card_ids: Vec<String>,
 ) -> Result<String, String> {
   emit_card_database_progress(
     &app,
@@ -269,9 +275,7 @@ fn update_card_database_blocking(
     .build()
     .map_err(|error| format!("Failed to initialize HTTP client: {}", error))?;
 
-  let project_dirs = ProjectDirs::from("com", "Teme1999", "RiftboundScanner")
-    .ok_or_else(|| "Failed to resolve the application data directory.".to_string())?;
-  let cards_cache_dir = project_dirs.data_local_dir().join("cards");
+  let cards_cache_dir = card_cache_directory()?;
   fs::create_dir_all(&cards_cache_dir)
     .map_err(|error| format!("Failed to create image cache directory {}: {}", cards_cache_dir.display(), error))?;
 
@@ -298,10 +302,10 @@ fn update_card_database_blocking(
     return Err("No cards were found in the Riot gallery data.".to_string());
   }
 
-  let existing_ids = existing_card_ids.into_iter()
-    .map(|id| id.trim().to_string())
-    .filter(|id| !id.is_empty())
-    .collect::<HashSet<_>>();
+  let existing_ids = covered_gallery_ids(existing_card_ids, cached_card_ids, |id| {
+    fs::metadata(cards_cache_dir.join(format!("{id}.webp")))
+      .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+  });
   let total_gallery_cards = raw_cards.len();
   let raw_cards = missing_gallery_cards(raw_cards, &existing_ids);
   let total_cards = raw_cards.len();
@@ -400,11 +404,37 @@ fn extract_next_data(html: &str) -> Result<Value, String> {
   serde_json::from_str(json_text).map_err(|error| format!("Failed to parse Riot gallery JSON: {}", error))
 }
 
+// A card ID is also used as a single file stem inside the app's cache.
+fn valid_card_id(id: &str) -> bool {
+  if id.len() > 160 || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) {
+    return false;
+  }
+  let stem = id.split('.').next().unwrap_or_default().to_ascii_uppercase();
+  !matches!(stem.as_str(), "AUX" | "NUL" | "CON" | "PRN")
+    && !matches!(stem.as_bytes(), [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9'])
+    && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
+fn covered_gallery_ids(
+  existing_ids: Vec<String>,
+  cached_ids: Vec<String>,
+  has_image: impl Fn(&str) -> bool,
+) -> HashSet<String> {
+  let mut covered = existing_ids.into_iter().collect::<HashSet<_>>();
+  // Bundled images are embedded in the app, not in the writable card cache.
+  for id in cached_ids {
+    if covered.contains(&id) && valid_card_id(&id) && !has_image(&id) {
+      covered.remove(&id);
+    }
+  }
+  covered
+}
+
 fn missing_gallery_cards(raw_cards: Vec<Value>, existing_ids: &HashSet<String>) -> Vec<Value> {
-  let mut seen_ids = HashSet::new();
+  let mut seen_ids = existing_ids.iter().map(|id| id.to_ascii_lowercase()).collect::<HashSet<_>>();
   raw_cards.into_iter().filter(|raw| {
-    let id = value_to_string(raw.get("id")).trim().to_string();
-    !id.is_empty() && !existing_ids.contains(&id) && seen_ids.insert(id)
+    let id = raw.get("id").and_then(Value::as_str).unwrap_or_default();
+    valid_card_id(id) && seen_ids.insert(id.to_ascii_lowercase())
   }).collect()
 }
 
@@ -535,7 +565,23 @@ fn round_feature(value: f32) -> f32 {
   (value * 10_000.0).round() / 10_000.0
 }
 
+// A failed encode or a full disk must never leave a partial image that
+// the next incremental update treats as a successfully cached card.
+fn cache_card_image(image: &DynamicImage, path: &Path) -> Result<(), String> {
+  let directory = path.parent().ok_or("Missing card cache directory")?;
+  let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
+  image.write_to(staged.as_file_mut(), image::ImageFormat::WebP).map_err(|e| e.to_string())?;
+  staged.as_file().sync_all().map_err(|e| e.to_string())?;
+  staged.persist(path).map_err(|e| e.to_string())?;
+  Ok(())
+}
+
 fn normalize_card(raw: &Value, client: &Client, cards_cache_dir: &Path) -> Result<Option<CardHashRecord>, String> {
+  let id = raw.get("id").and_then(Value::as_str).unwrap_or_default();
+  let name = raw.get("name").and_then(Value::as_str).unwrap_or_default();
+  if !valid_card_id(id) || name.trim().is_empty() {
+    return Ok(None);
+  }
   let card_image_url = raw
     .get("cardImage")
     .and_then(|value| value.get("url"))
@@ -593,6 +639,9 @@ fn normalize_card(raw: &Value, client: &Client, cards_cache_dir: &Path) -> Resul
     .and_then(Value::as_str)
     .unwrap_or("")
     .to_uppercase();
+  if set_id.trim().is_empty() {
+    return Ok(None);
+  }
   let set_name = set_value
     .and_then(|value| value.get("value"))
     .and_then(|value| value.get("label"))
@@ -670,16 +719,15 @@ fn normalize_card(raw: &Value, client: &Client, cards_cache_dir: &Path) -> Resul
     image = DynamicImage::ImageRgba8(rotated);
   }
 
-  let image_path = cards_cache_dir.join(format!("{}.webp", raw.get("id").map(|value| value_to_string(Some(value))).unwrap_or_default()));
-  image
-    .save_with_format(&image_path, image::ImageFormat::WebP)
+  let image_path = cards_cache_dir.join(format!("{id}.webp"));
+  cache_card_image(&image, &image_path)
     .map_err(|error| format!("Failed to save cached card image {}: {}", image_path.display(), error))?;
 
   let features = compute_color_grid(&image);
 
   Ok(Some(CardHashRecord {
-    id: raw.get("id").map(|value| value_to_string(Some(value))).unwrap_or_default(),
-    name: raw.get("name").map(|value| value_to_string(Some(value))).unwrap_or_default(),
+    id: id.to_string(),
+    name: name.to_string(),
     number: raw
       .get("collectorNumber")
       .map(|value| value_to_string(Some(value)))
@@ -780,6 +828,45 @@ mod tests {
   fn ignores_empty_ids_and_duplicate_gallery_rows() {
     let missing = missing_gallery_cards(vec![json!({}), gallery_card(""), gallery_card("rad-001"), gallery_card("rad-001")], &HashSet::new());
     assert_eq!(missing, vec![gallery_card("rad-001")]);
+  }
+
+  #[test]
+  fn repairs_missing_downloads_without_testing_bundled_images() {
+    let existing = vec!["bundled".to_string(), "local".to_string(), "gone".to_string()];
+    let cached = vec!["local".to_string(), "gone".to_string()];
+    let covered = covered_gallery_ids(existing, cached, |id| {
+      assert_ne!(id, "bundled");
+      id == "local"
+    });
+    let raw = ["bundled", "local", "gone", "new"].into_iter().map(gallery_card).collect();
+    assert_eq!(missing_gallery_cards(raw, &covered), vec![gallery_card("gone"), gallery_card("new")]);
+  }
+
+  #[test]
+  fn cache_updates_replace_a_complete_image_and_deduplicate_windows_filenames() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rad-001.webp");
+    fs::write(&path, []).unwrap();
+    cache_card_image(&DynamicImage::new_rgb8(48, 64), &path).unwrap();
+    assert_eq!(image::image_dimensions(&path).unwrap(), (48, 64));
+    let before = fs::read(&path).unwrap();
+    assert!(cache_card_image(&DynamicImage::new_rgb8(0, 0), &path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    let known = HashSet::from(["rad-001".to_string()]);
+    let raw = ["RAD-001", "rad-002", "RAD-002"].into_iter().map(gallery_card).collect();
+    assert_eq!(missing_gallery_cards(raw, &known), vec![gallery_card("rad-002")]);
+  }
+
+  #[test]
+  fn cache_uses_only_valid_card_file_stems() {
+    let invalid = ["../outside", r"other\card", "a:b", ".hidden", " ", "aux.variant", "LPT1", "con"];
+    assert!(!valid_card_id(&"x".repeat(161)));
+    let ids = invalid.map(String::from).to_vec();
+    covered_gallery_ids(ids.clone(), ids, |_| panic!("Invalid ID was used for a cache lookup"));
+    let raw = invalid.into_iter().map(gallery_card).collect();
+    assert!(missing_gallery_cards(raw, &HashSet::new()).is_empty());
+    assert!(valid_card_id("ogn-299-star-298"));
   }
 
 }

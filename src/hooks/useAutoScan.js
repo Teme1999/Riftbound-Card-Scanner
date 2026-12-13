@@ -1,9 +1,9 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { isReliableScanResult } from '../lib/scanQuality.js';
+import { isReliableScanResult, MAX_CAMERA_GAP_MS } from '../lib/scanQuality.js';
 import { hasLocalArtworkSupport } from '../lib/localArtwork.js';
 import { copyScanEvidence } from '../lib/scanEvidence.js';
 import { emitScanDiagnostic } from '../lib/scanDiagnostics.js';
-import { hasStrongVisualProof } from '../lib/cardVisualProof.js';
+import { hasStrongVisualProof, MAX_GEOMETRY_GAP_MS } from '../lib/cardVisualProof.js';
 import { hasRuneArtwork, hasRuneTextArtwork } from '../lib/cardRuneVerification.js';
 import { SCANNER_DIAGNOSTICS_AVAILABLE } from '../lib/scannerExperiments.js';
 
@@ -67,12 +67,15 @@ export function useAutoScan({ cameraIsActive, isProcessing, detectSingleFrame, c
       processing = true;
       const generation = generationRef.current;
       try {
-        const result = await latestRef.current.detectSingleFrame(latestRef.current.captureFrame, { includeCandidate: true, retainEvidence: debugEnabled });
+        const result = await latestRef.current.detectSingleFrame(latestRef.current.captureFrame, {
+          includeCandidate: true, retainEvidence: debugEnabled,
+          lockedCardId: mode === 'auto' ? lockedCardIdRef.current : null,
+        });
         if (cancelled || generation !== generationRef.current || modeRef.current !== mode || contextRef.current !== recognitionContext) return;
         if (result?.skipped) {
           emitScanDiagnostic('auto-decision',{reason:'no-fresh-source'});
           const session = sessionRef.current;
-          if (session && !session.committed && Date.now() - session.lastSeenAt > 1500) clearSession();
+          if (session && !session.committed && Date.now() - session.lastSeenAt > MAX_CAMERA_GAP_MS) clearSession();
           return;
         }
         // A buffered image is one observation, even if it is selected twice.
@@ -85,12 +88,30 @@ export function useAutoScan({ cameraIsActive, isProcessing, detectSingleFrame, c
         let session = sessionRef.current;
         const now = Date.now();
         const textFrames = textFramesRef.current;
+        const verified = hasStrongVisualProof(result);
+        // Two worker replies may bunch together or arrive far apart. Compare
+        // the source images in one camera epoch, falling back to completion
+        // time only when a source clock is unavailable.
+        const hasCapturePair = result?.recognitionEpoch != null &&
+          result.recognitionEpoch === session?.recognitionEpoch &&
+          Number.isFinite(session.lastCapturedAt) && Number.isFinite(result.capturedAt);
+        const gap = hasCapturePair ? result.capturedAt - session.lastCapturedAt : now - session?.lastSeenAt;
+        if (result?.capturedAt != null && (!Number.isFinite(result.capturedAt) ||
+            result.capturedAt > now || now - result.capturedAt > MAX_CAMERA_GAP_MS || (hasCapturePair && gap <= 0))) {
+          emitScanDiagnostic('auto-decision', { frameId: result.frameId, reason: 'stale-visual-source' });
+          textFrames.frames = [];
+          if (session && !session.committed) clearSession();
+          // A delayed OCR reply must not carry this source into a later vote.
+          latestRef.current.resetRecognition?.();
+          return;
+        }
         if (result?.textVerification && result.frameId != null && result.quality?.acceptable) {
           if (textFrames.key !== result.recognitionEpoch) {
             textFrames.key = result.recognitionEpoch; textFrames.frames = [];
             if (session && !session.committed) { clearSession(); session = null; }
           }
           textFrames.frames.push({ frameId: result.frameId, at: result.capturedAt ?? now,
+            detectorProposal: result.detectorProposal, textConflict: result.textVerification.status === 'conflict',
             candidates: result.visualCandidates || [], runeArtwork:result.visualVerification,geometryConflict: result.geometryConflict,requiresTextConfirmation:result.requiresTextConfirmation });
           // Compare capture times. Inference latency must not consume the
           // freshness window between independent camera observations.
@@ -116,26 +137,27 @@ export function useAutoScan({ cameraIsActive, isProcessing, detectSingleFrame, c
           return;
         }
         if (session?.committed) { clearSession(); session = null; }
-        if (mode === 'auto' && !session && now < cooldownUntilRef.current && !hasStrongVisualProof(result) && result.confirmationMethod!=='rune-text') {
+        if (mode === 'auto' && !session && now < cooldownUntilRef.current && !verified && result.confirmationMethod!=='rune-text') {
           emitScanDiagnostic('auto-decision',{frameId:result.frameId,cardId,reason:'cooldown',remainingMs:cooldownUntilRef.current-now});return;
         }
         const qualityScore = Number.isFinite(result.quality.score) ? result.quality.score : 0.5;
         const score = result.similarity * 0.65 + qualityScore * 0.25 + result.confidence * 0.1;
-        if (!session || session.cardId !== cardId || session.recognitionEpoch !== result.recognitionEpoch || (hasStrongVisualProof(result) && now-session.lastSeenAt>1000)) {
+        if (!session || session.cardId !== cardId || session.recognitionEpoch !== result.recognitionEpoch || (verified && gap > MAX_GEOMETRY_GAP_MS)) {
           session = { cardId, recognitionEpoch:result.recognitionEpoch, firstSeenAt: now, lastSeenAt: now, hits: 0, consecutive: 0, fastConsecutive: 0, geometryConsecutive:0, sourceFrameIds: [], misses: 0, committed: false, bestScore: -1 };
           // Reuse actual visual observations gathered while OCR was pending.
           // Text callbacks and preprocessing retries never increment this count.
           if(result.confirmationMethod==='rune-text'&&hasRuneTextArtwork(result.textVerification,cardId)){
             const sources=result.textVerification.sourceFrameIds.filter(id=>id!==result.frameId);
             session.sourceFrameIds=[...new Set(sources)];session.hits=session.consecutive=session.sourceFrameIds.length;
-          } else if (result.textVerification && !hasStrongVisualProof(result)) {
+          } else if (result.textVerification && !verified) {
             const eligible = [];
             for (let i = textFrames.frames.length - 1; i >= 0; i--) {
               const f = textFrames.frames[i], candidate = f.candidates.find((c) => c.id === cardId);
               const runeText=result.confirmationMethod==='rune-text'&&!f.geometryConflict&&hasRuneArtwork(f.runeArtwork,cardId,f.frameId);
               const localText = ['name-number-local-artwork','name-number-aligned-artwork'].includes(result.confirmationReason) && hasLocalArtworkSupport(candidate);
               if (!candidate || (!runeText&&!localText && candidate.similarity < result.minSimilarity) ||
-                (!runeText&&result.confirmationMethod !== 'text' && (f.geometryConflict || f.requiresTextConfirmation || candidate.similarityGap < .05))) break;
+                (!runeText&&result.confirmationMethod !== 'text' && (f.geometryConflict || f.requiresTextConfirmation ||
+                  f.detectorProposal || f.textConflict || candidate.similarityGap < .05))) break;
               eligible.unshift(f);
             }
             if (eligible.length) {
@@ -148,10 +170,11 @@ export function useAutoScan({ cameraIsActive, isProcessing, detectSingleFrame, c
         session.hits++;
         session.consecutive++;
         session.fastConsecutive = result.similarity >= .96 && result.similarityGap >= .07 ? (session.fastConsecutive || 0) + 1 : 0;
-        session.geometryConsecutive = hasStrongVisualProof(result) && result.frameId != null ? (session.geometryConsecutive || 0) + 1 : 0;
+        session.geometryConsecutive = verified && result.frameId != null ? (session.geometryConsecutive || 0) + 1 : 0;
         if (result.frameId != null) session.sourceFrameIds = [...(session.sourceFrameIds || []), result.frameId].slice(-8);
         session.misses = 0;
         session.lastSeenAt = now;
+        session.lastCapturedAt = result.capturedAt;
         if (result.textVerification || score >= session.bestScore) { session.bestResult = result; session.bestScore = score; }
         setDebugPreview(session.bestResult);
         const fastReady = session.fastConsecutive >= 2 || session.geometryConsecutive >= 2 || (result.confirmationMethod==='rune-text'&&session.consecutive>=2);

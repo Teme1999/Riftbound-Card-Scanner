@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { SCAN_SOUND_STORAGE_KEY, normalizeScanSound, ScanSoundPlayer } from '../lib/scanSound.js';
 
-export function useScanSound() {
+export function useScanSound(onSaveError) {
   const [settings, setSettings] = useState(() => {
     try { return normalizeScanSound(JSON.parse(localStorage.getItem(SCAN_SOUND_STORAGE_KEY))); }
     catch { return normalizeScanSound(null); }
@@ -12,8 +12,8 @@ export function useScanSound() {
   if (!playerRef.current) playerRef.current = new ScanSoundPlayer();
 
   useEffect(() => {
-    try { localStorage.setItem(SCAN_SOUND_STORAGE_KEY, JSON.stringify(settings)); } catch { /* Keep session settings. */ }
-  }, [settings]);
+    try { localStorage.setItem(SCAN_SOUND_STORAGE_KEY, JSON.stringify(settings)); } catch { onSaveError?.(true); }
+  }, [settings, onSaveError]);
 
   useEffect(() => {
     if (!settings.enabled || settings.volume <= 0) return undefined;

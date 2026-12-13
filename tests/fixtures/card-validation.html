@@ -10,6 +10,7 @@ table { border-collapse:collapse; margin:20px 0; } td, th { padding:6px 14px; te
 </style>
 <h1>Card asset validation</h1>
 <p>Synthetic reference images only. This does not measure real camera accuracy. No collection or imported database is modified.</p>
+<p>Historical rows use the original 0.68 candidate threshold. The separate shadow check uses the production artwork fallback on the same crops, with no geometry or readable text. Both report individual frames. Neither simulates a multi-frame camera lock.</p>
 <button id="run">Run scanner checks</button>
 <p id="status" role="status">Ready</p>
 <div id="summary"></div>
@@ -19,7 +20,10 @@ import CardMatcher from '/src/lib/cardMatcher.js';
 import YOLODetector from '/src/lib/yoloDetector.js';
 import { readCanvasQuality, isReliableScanResult } from '/src/lib/scanQuality.js';
 import { selectGuideDetection } from '/src/lib/scanGeometry.js';
+import { recognizeCard, buildRecognitionResult, applyTextVerification } from '/src/lib/cardRecognition.js';
+import { AUTOMATIC_ARTWORK_MINIMUM, SCAN_ACCEPTANCE_POLICY } from '/src/lib/scanAcceptance.js';
 
+const HISTORICAL_CANDIDATE_MINIMUM = .68;
 const status = document.querySelector('#status'), output = document.querySelector('#report');
 const preview = document.querySelector('#preview');
 function canvas(width, height) { const c = document.createElement('canvas'); c.width = width; c.height = height; return c; }
@@ -55,17 +59,42 @@ function record(stats, expected, source, matcher) {
   const correct = result?.card.id === expected.id;
   if (correct) stats.correctTop1++;
   const reliable = isReliableScanResult({ cardData: result?.card, quality, matched: true,
-    similarity: result?.similarity, similarityGap: result ? result.similarity - result.secondBestSim : 0 });
+    similarity: result?.similarity, similarityGap: result ? result.similarity - result.secondBestSim : 0 }, HISTORICAL_CANDIDATE_MINIMUM);
   if (reliable) stats.accepted++;
   if (reliable && !correct) {
     stats.wrongAccepted++;
     if (stats.examples.length < 8) stats.examples.push({ expected: expected.id, actual: result.card.id, similarity: result.similarity });
   }
+  return result;
+}
+async function checkShadow(stats, card, source, matcher, historical) {
+  const { match, quality } = await recognizeCard({ source, detection: { cropCanvas: source }, matcher, candidates: true });
+  const base = buildRecognitionResult(match, quality, AUTOMATIC_ARTWORK_MINIMUM);
+  const result = applyTextVerification(base, match, { status: 'unreadable' });
+  const eligible = isReliableScanResult(result, AUTOMATIC_ARTWORK_MINIMUM);
+  const sample = { expected: card.id, actual: result.cardData?.id, similarity: result.similarity, eligible, reason: result.reason };
+  stats.total++;
+  if (!quality.acceptable) stats.qualityRejected++;
+  if (sample.actual === card.id) stats.correctTop1++;
+  if (eligible) stats.accepted++;
+  if (eligible && sample.actual !== card.id) {
+    stats.wrongAccepted++;
+    if (stats.examples.length < 8) stats.examples.push(sample);
+  }
+  if (card.id === 'rad-170-167') {
+    // Test the historical candidate itself as well as today's ranking. A
+    // different top pick must not conceal a regression in the acceptance rule.
+    const replay = buildRecognitionResult(historical, quality, AUTOMATIC_ARTWORK_MINIMUM);
+    stats.ironRevenant = { current: sample, historicalCandidate: historical?.card.id,
+      historicalSimilarity: historical?.similarity, historicalEligibleToday: isReliableScanResult(replay, AUTOMATIC_ARTWORK_MINIMUM) };
+  }
 }
 const statistics = () => ({ total:0, correctTop1:0, accepted:0, wrongAccepted:0, qualityRejected:0, examples:[] });
 document.querySelector('#run').onclick = async () => {
   document.querySelector('#run').disabled = true;
-  const report = { type:'synthetic-reference-regression', sets:{}, clean:statistics(), scenarios:{}, detector:statistics(), missing:[], rejectedClean:[] };
+  const report = { type:'synthetic-reference-regression', sets:{}, clean:statistics(), scenarios:{}, detector:statistics(), missing:[], rejectedClean:[],
+    historicalMinimum: HISTORICAL_CANDIDATE_MINIMUM,
+    productionShadow: { ...statistics(), policy: SCAN_ACCEPTANCE_POLICY, minimum: AUTOMATIC_ARTWORK_MINIMUM } };
   let detector;
   try {
     const db = await (await fetch('/card-hashes.json')).json();
@@ -97,7 +126,11 @@ document.querySelector('#run').onclick = async () => {
       if (!detectorOnly) record(report.clean, card, clean, matcher);
       if (!readCanvasQuality(clean).acceptable) report.rejectedClean.push(card.id);
       if (['RAD', 'VEN'].includes(card.set)) {
-        if (!detectorOnly) for (const scenario of scenarios) record(report.scenarios[scenario], card, altered(image, scenario, index + 1), matcher);
+        if (!detectorOnly) for (const scenario of scenarios) {
+          const crop = altered(image, scenario, index + 1);
+          const historical = record(report.scenarios[scenario], card, crop, matcher);
+          if (scenario === 'shadow') await checkShadow(report.productionShadow, card, crop, matcher, historical);
+        }
         if (detectorIds.has(card.id)) detectorCards.push({ card, image });
       }
       if (index % 8 === 0) { status.textContent = `Matching reference ${index + 1}/${db.cards.length}`; await tick(); }
@@ -119,18 +152,26 @@ document.querySelector('#run').onclick = async () => {
       preview.width = source.width; preview.height = source.height; preview.getContext('2d').drawImage(source, 0, 0);
       status.textContent = `Detector ${report.detector.total}/${detectorCards.length * 3}: ${card.id} ${scenario}`; await tick();
     }
-    report.checksPassed = !report.missing.length && !report.rejectedClean.length &&
+    report.historicalChecksPassed = !report.missing.length && !report.rejectedClean.length &&
       report.sets.RAD >= 219 && report.sets.VEN >= 237 &&
       report.clean.wrongAccepted === 0 && Object.values(report.scenarios).every((s) => s.wrongAccepted === 0) &&
       report.scenarios['very-dark'].qualityRejected === report.scenarios['very-dark'].total &&
       report.detector.wrongAccepted === 0 && report.detector.accepted > 0;
-    status.textContent = report.checksPassed ? 'PASS - synthetic checks complete' : 'FAIL - inspect report';
+    const shadow = report.productionShadow, iron = shadow.ironRevenant;
+    report.productionShadowPassed = detectorOnly ? null : Boolean(iron?.historicalCandidate &&
+      (!iron.historicalEligibleToday || iron.historicalCandidate === iron.current.expected) &&
+      shadow.total === report.sets.RAD + report.sets.VEN && shadow.wrongAccepted === 0 && shadow.accepted > 0);
+    report.checksPassed = report.historicalChecksPassed && report.productionShadowPassed !== false;
+    status.textContent = 'Historical checks ' + (report.historicalChecksPassed ? 'PASS' : 'FAIL') +
+      ' · Production shadow fallback ' + (detectorOnly ? 'SKIPPED' : report.productionShadowPassed ? 'PASS' : 'FAIL');
   } catch (error) { report.error = error.stack || String(error); status.textContent = 'FAIL - exception'; }
   finally {
     detector?.dispose(); output.textContent = JSON.stringify(report, null, 2);
-    const rows = [['All clean references', report.clean], ...Object.entries(report.scenarios), ['ONNX + matcher', report.detector]];
+    const rows = [['All clean references', report.clean], ...Object.entries(report.scenarios), ['ONNX + matcher', report.detector]]
+      .map(([label, stats]) => ['Historical ' + label, stats]);
+    if (!report.detectorOnly) rows.push(['Production shadow fallback', report.productionShadow]);
     const table = document.createElement('table');
-    for (const values of [['Scenario', 'Inputs', 'Correct top 1', 'Accepted', 'Wrong accepted', 'Quality rejected'],
+    for (const values of [['Scenario', 'Inputs', 'Correct top 1', 'Eligible', 'Wrong eligible', 'Quality rejected'],
       ...rows.map(([label, s]) => [label, s.total, s.correctTop1, s.accepted, s.wrongAccepted, s.qualityRejected])]) {
       const row = table.insertRow(); for (const value of values) row.insertCell().textContent = value;
     }

@@ -4,7 +4,7 @@ import { hasRuneTextArtwork, hasRuneGeometry } from './cardRuneVerification.js';
 
 export const AUTOMATIC_ARTWORK_MINIMUM = .90;
 export const ARTWORK_SEPARATION = .05;
-export const SCAN_ACCEPTANCE_POLICY = 'joint-evidence-v6';
+export const SCAN_ACCEPTANCE_POLICY = 'joint-evidence-v7';
 
 // Scores remain observations, not probabilities. Different evidence paths have
 // different requirements; text confidence is never added to an artwork score.
@@ -20,7 +20,9 @@ export function assessScanAcceptance(result, { photo = false, minSimilarity = AU
   if (result.quality?.acceptable !== true) return fail(result.quality?.issue || 'invalid-quality');
   if (![result.similarity, result.similarityGap].every(Number.isFinite)) return fail('invalid-artwork');
   const proof = result.textVerification;
-  if (proof?.status === 'conflict') return fail('text-conflict');
+  if (proof?.status === 'conflict' || (proof?.status === 'confirmed' && proof.cardId && proof.cardId !== result.cardData.id)) {
+    return fail('text-conflict');
+  }
   if (hasStrongVisualProof(result) && !result.geometryConflict) return { ...base, phase: 'eligible', eligible: true,
     path: 'verified-artwork-geometry', reason: null, requirements: { ...base.requirements,
       standaloneArtwork: null, standaloneGap: null, independentVisualFrames: 2,
@@ -37,7 +39,6 @@ export function assessScanAcceptance(result, { photo = false, minSimilarity = AU
       requirements:{...base.requirements,standaloneArtwork:null,standaloneGap:null,independentVisualFrames:2,
         artworkCorroboration:'rune-printing-geometry',setConfidence:90}};
   }
-  if(result.requiresTextConfirmation&&result.confirmationMethod!=='text')return fail('reading-text');
   if (result.confirmationMethod === 'text') {
     const sourceIds = Array.isArray(proof?.sourceFrameIds) ? proof.sourceFrameIds : [];
     const independent = sourceIds.every(id => (typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id.length > 0)) &&
@@ -55,6 +56,8 @@ export function assessScanAcceptance(result, { photo = false, minSimilarity = AU
       requirements: { ...base.requirements, standaloneArtwork: null, standaloneGap: null,
         artworkCorroboration: result.similarity < threshold ? 'local-detail' : 'strong-artwork' } };
   }
+  if (result.ambiguousPrinting || result.visualVerification?.reason === 'printing-needs-text') return fail('ambiguous');
+  if (result.requiresTextConfirmation) return fail('reading-text');
   if(result.detectorProposal)return fail('detector-unconfirmed');
   if (result.geometryConflict) return fail('geometry-conflict');
   if (result.similarity < threshold) return fail('low-similarity');

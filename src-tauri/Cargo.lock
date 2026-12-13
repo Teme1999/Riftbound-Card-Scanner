@@ -2814,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "riftbound_scanner"
-version = "26.10.3001"
+version = "26.12.1301"
 dependencies = [
  "directories",
  "image",
@@ -2826,6 +2826,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "tempfile",
  "url",
  "webbrowser",
 ]

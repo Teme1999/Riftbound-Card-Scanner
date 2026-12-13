@@ -21,6 +21,7 @@ export function useCamera({ deviceId = '', profile = 'auto' } = {}) {
   const frameBufferRef = useRef(new BestFrameBuffer());
   const frameSequenceRef = useRef(0);
   const requestRef = useRef(0);
+  const playingRequestRef = useRef(null);
 
   const startCamera = useCallback(async () => {
     const request = ++requestRef.current;
@@ -39,8 +40,9 @@ export function useCamera({ deviceId = '', profile = 'auto' } = {}) {
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
+        if (request !== requestRef.current) return;
+        playingRequestRef.current = request;
       }
-      if (request !== requestRef.current) return;
       setCapabilities(track?.getCapabilities?.() || null);
       setSettings(appliedSettings);
       setTorchOn(false);
@@ -75,6 +77,7 @@ export function useCamera({ deviceId = '', profile = 'auto' } = {}) {
       videoRef.current.srcObject = null;
     }
     setTorchOn(false);
+    setCapabilities(null);
     setIsActive(false);
   }, []);
 
@@ -120,9 +123,15 @@ export function useCamera({ deviceId = '', profile = 'auto' } = {}) {
     };
   }, []);
 
+  // An active restart keeps the sampler running while the video element can
+  // still display the previous stream. A new request invalidates both capture
+  // paths immediately, until play() completes for that same request.
+  const isVideoReady = useCallback(() => playingRequestRef.current === requestRef.current &&
+    Boolean(streamRef.current) && videoRef.current?.srcObject === streamRef.current, []);
+
   const sampleFrame = useCallback(() => {
     const video = videoRef.current;
-    if (!streamRef.current || !video?.videoWidth || !video.videoHeight) return null;
+    if (!isVideoReady() || !video?.videoWidth || !video.videoHeight) return null;
     const buffer = frameBufferRef.current;
     if (buffer.lastVideoTime === video.currentTime) return null;
     const region = getVideoScanRegion(video.videoWidth, video.videoHeight, video.clientWidth, video.clientHeight);
@@ -144,7 +153,7 @@ export function useCamera({ deviceId = '', profile = 'auto' } = {}) {
     const issue = frame.moving ? 'moving' : quality.issue;
     setCaptureQuality((previous) => previous?.issue === issue ? previous : { issue });
     return frame;
-  }, []);
+  }, [isVideoReady]);
 
   useEffect(() => {
     if (!isActive) return undefined;
@@ -152,11 +161,11 @@ export function useCamera({ deviceId = '', profile = 'auto' } = {}) {
     return () => clearInterval(timer);
   }, [isActive, sampleFrame]);
 
-  const captureFrame = useCallback(() => {
-    if (!isActive || !videoRef.current) return null;
+  const captureFrame = useCallback(({ afterFrameId, verifiedRune } = {}) => {
+    if (!isActive || !isVideoReady()) return null;
     sampleFrame();
-    return frameBufferRef.current.best(Date.now())?.canvas || null;
-  }, [isActive, sampleFrame]);
+    return frameBufferRef.current.best(Date.now(), afterFrameId, verifiedRune)?.canvas || null;
+  }, [isActive, isVideoReady, sampleFrame]);
 
   const hasTorch = supportsTorch(capabilities);
   const hasFocusControl = capabilities?.focusMode?.includes?.('continuous') === true;

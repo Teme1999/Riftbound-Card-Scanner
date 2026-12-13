@@ -14,7 +14,7 @@ const ScannerCardRow = memo(function ScannerCardRow({ card, index, onUpdate, onR
   const canSplitVariant = Boolean(onSplit) && quantity > 1 && !foilOnly;
 
   const handleFieldChange = (field, value) => {
-    onUpdate(index, { ...card, [field]: value });
+    onUpdate(index, { [field]: value });
   };
 
   return (
@@ -69,7 +69,8 @@ const ScannerCardRow = memo(function ScannerCardRow({ card, index, onUpdate, onR
             {/* Quantity */}
             <div className="flex items-center gap-0.5">
               <button
-                onClick={() => handleFieldChange('quantity', Math.max(1, quantity - 1))}
+                onClick={() => handleFieldChange('quantityDelta', -1)}
+                aria-label={`Decrease quantity of ${cardData.name}`}
                 className="w-6 h-6 rounded-lg bg-rift-800 border border-rift-600/40 flex items-center justify-center text-rift-300 hover:bg-rift-600 transition-colors"
               >
                 <Minus className="w-2.5 h-2.5" />
@@ -77,16 +78,18 @@ const ScannerCardRow = memo(function ScannerCardRow({ card, index, onUpdate, onR
               <input
                 type="text"
                 inputMode="numeric"
+                aria-label={`Quantity of ${cardData.name}`}
                 value={quantity}
                 onChange={(e) => {
-                  const v = parseInt(e.target.value);
-                  if (!isNaN(v)) handleFieldChange('quantity', Math.min(99, Math.max(1, v)));
+                  const v = Number(e.target.value);
+                  if (Number.isSafeInteger(v) && v > 0) handleFieldChange('quantity', v);
                 }}
                 className="h-6 text-center text-xs font-mono bg-rift-800 border border-rift-600/40 rounded-lg text-rift-100 focus:outline-none focus:border-gold-500/60"
                 style={{ width: `${Math.max(2, String(quantity).length + 1)}ch` }}
               />
               <button
-                onClick={() => handleFieldChange('quantity', Math.min(99, quantity + 1))}
+                aria-label={`Increase quantity of ${cardData.name}`}
+                onClick={() => handleFieldChange('quantityDelta', 1)}
                 className="w-6 h-6 rounded-lg bg-rift-800 border border-rift-600/40 flex items-center justify-center text-rift-300 hover:bg-rift-600 transition-colors"
               >
                 <Plus className="w-2.5 h-2.5" />

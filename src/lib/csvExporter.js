@@ -142,7 +142,7 @@ function getVariantLabel(card) {
 
 function buildCardNexusRow(card) {
   const exportName = card.cardData.name;
-  const exportCollector = (card.cardData.collectorNumber || '').replace(/\*/g, '');
+  const exportCollector = String(card.cardData.collectorNumber || '').replace(/\*/g, '');
   const exportSet = card.promo ? 'OGNX' : (card.cardData.set || 'OGN');
 
   return [
@@ -154,6 +154,21 @@ function buildCardNexusRow(card) {
     escapeCSV(card.language || 'English'),
     card.foil ? 'Foil' : 'Standard',
   ];
+}
+
+// Keep the external schema intact, but let users choose a format that retains
+// printing information before the export loses it.
+export function getExportWarning(cards, format = EXPORT_FORMATS.CARDNEXUS) {
+  if (normalizeExportFormat(format) !== EXPORT_FORMATS.CARDNEXUS) return null;
+  const warnings = [];
+  if (cards.some(({ cardData }) => String(cardData?.collectorNumber || '').includes('*'))) {
+    warnings.push('CardNexus removes * from collector numbers. Star variants can look identical to other printings.');
+  }
+  if (cards.some(({ promo, cardData }) => promo && cardData?.set !== 'OGN')) {
+    warnings.push('CardNexus exports every promo under OGNX, including promos from other sets.');
+  }
+  if (!warnings.length) return null;
+  return [...warnings, 'Choose Piltover Archive in Settings to keep these details.', 'Continue with CardNexus?'].join('\n\n');
 }
 
 function buildPiltoverRow(card) {

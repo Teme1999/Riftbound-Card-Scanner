@@ -1,4 +1,4 @@
-import { frameDifference, isScanFrameCancelled } from './scanQuality.js';
+import { frameDifference, isScanFrameCancelled, MAX_CAMERA_GAP_MS } from './scanQuality.js';
 import { hasLocalArtworkSupport } from './localArtwork.js';
 import { emitScanDiagnostic } from './scanDiagnostics.js';
 import { hasRuneGeometry } from './cardRuneVerification.js';
@@ -6,8 +6,8 @@ import { hasRuneGeometry } from './cardRuneVerification.js';
 export const TEXT_BUDGET_MS = 2000;
 export const TEXT_RETRY_DELAY_MS = 1000;
 
-// OCR never owns the camera loop. It consumes immutable crops and emits evidence
-// that the next fresh visual observation can use, never a synthetic camera frame.
+// OCR consumes immutable crops. A result always belongs to an actual source
+// frame. Finishing an OCR job never creates another visual observation.
 export class CardTextVerification {
   constructor(reader, { now = () => Date.now(), budget = TEXT_BUDGET_MS, requiredReads = 2 } = {}) {
     this.reader = reader; this.now = now; this.budget = budget; this.requiredReads = requiredReads;
@@ -17,6 +17,7 @@ export class CardTextVerification {
     this.photoAbort?.abort(); this.photoAbort = null;
     if (this.session) {
       emitScanDiagnostic('ocr-reset',{reason,sessionId:this.session.id,trackId:this.session.trackId});
+      this.session.motionSignal?.removeEventListener('abort', this.session.onMotion);
       clearTimeout(this.session.timer); this.session.abort.abort(); this.session.queued = null;
     }
     this.session = null;
@@ -24,19 +25,23 @@ export class CardTextVerification {
   dispose() { this.reset(); this.reader.dispose?.(); }
   getGeometryHint({frame,context,capturedAt}) {
     const session=this.session;
-    if(!session||session.conflict||session.context!==context||this.now()-session.lastSeenAt>1500||isScanFrameCancelled(frame)||
-      !frame?.scanMotionContext||session.motionEpoch!==frame.scanMotionEpoch)return null;
+    if(!session||session.conflict||session.context!==context||this.now()-session.lastSeenAt>MAX_CAMERA_GAP_MS||isScanFrameCancelled(frame)||
+      !frame?.scanMotionContext||session.motionContext!==frame.scanMotionContext||session.motionEpoch!==frame.scanMotionEpoch)return null;
     const read=session.reads.filter(r=>r.status==='confirmed'&&r.nameConfidence>=90&&r.codeConfidence>=90&&
       Number.isFinite(r.capturedAt)&&capturedAt>=r.capturedAt&&capturedAt-r.capturedAt<=this.budget).at(-1);
     return read?{cardId:read.cardId}:null;
   }
   expireAt(session, deadline) {
     clearTimeout(session.timer);session.deadline=deadline;
-    session.timer=setTimeout(()=>{
-      if(this.session!==session)return;
+    session.timer=setTimeout(() => this.expire(session), Math.max(0, deadline-this.now()));
+  }
+  expire(session) {
+    if (this.session !== session || session.expired) return;
+    clearTimeout(session.timer);
+    if (session.attempts.size && !['confirmed', 'conflict'].includes(this.verdict(session).status)) {
       emitScanDiagnostic('ocr-timeout',{sessionId:session.id,trackId:session.trackId});
-      session.expired=true;session.queued=null;session.abort.abort();
-    },Math.max(0,deadline-this.now()));
+    }
+    session.expired=true;session.queued=null;session.abort.abort();
   }
   async verifyPhoto(crop, { hint, index, frameId, alternativeCrops = [] }) {
     this.reset();
@@ -60,34 +65,65 @@ export class CardTextVerification {
     const fingerprint = frame?.scanQuality?.fingerprint?.length?frame.scanQuality.fingerprint:observation.trackingFingerprint || observation.quality.fingerprint;
     const anchorId = hasLocalArtworkSupport(candidates[0]) ? candidates[0].card.id : null;
     let session = this.session;
-    const changedReason = session && (session.context !== context ? 'context-changed' : now-session.lastSeenAt>1500 ? 'capture-gap' :
+    const sameCamera = motionEpoch != null && session?.motionContext === frame.scanMotionContext && session.motionEpoch === motionEpoch;
+    const resultGapMs = session && now - session.lastSeenAt;
+    const captureGapMs = session && observation.capturedAt - session.latest.observation.capturedAt;
+    // A long inference may finish late even though the next camera sample
+    // was captured promptly. Only trust time from a live, continuous stream.
+    const freshCapture = sameCamera && captureGapMs > 0 && captureGapMs <= MAX_CAMERA_GAP_MS &&
+      now >= observation.capturedAt && now - observation.capturedAt <= this.budget;
+    if (session && resultGapMs > MAX_CAMERA_GAP_MS) {
+      emitScanDiagnostic('ocr-gap', {
+        resultGapMs, captureGapMs, processingMs: now - observation.observedAt, continuousMotion: sameCamera,
+      });
+    }
+    const changedReason = session && (session.context !== context ? 'context-changed' :
       session.fingerprintSource!==fingerprintSource ? 'tracking-source-changed' :
-      session.motionEpoch!==motionEpoch ? 'camera-motion' :
+      motionEpoch != null && !sameCamera ? 'camera-motion' :
+      resultGapMs > MAX_CAMERA_GAP_MS && !freshCapture ? 'capture-gap' :
       session.anchorId&&anchorId&&session.anchorId!==anchorId ? 'artwork-identity-changed' :
       motionEpoch==null&&frameDifference(session.fingerprint,fingerprint)>.1 ? 'scene-changed' :
       session.box&&observation.box&&Math.hypot(session.box.cx-observation.box.cx,session.box.cy-observation.box.cy)>Math.max(1,observation.box.h)*.18 ? 'card-moved' :
       !candidates.some(c=>session.candidateIds.includes(c.card.id)) ? 'visual-candidates-changed' : null);
     const changed=Boolean(changedReason);
+    // A busy renderer can deliver the new frame before the deadline timer.
+    // Expire once before retry selection so that frame isn't wasted.
+    if (session && !changed && now >= session.deadline) this.expire(session);
     const previousVerdict=session&&this.verdict(session);
     const freshFrame=session&&observation.frameId!=null&&observation.frameId!==session.lastFrameId&&!session.attempts.has(observation.frameId)&&
       (observation.capturedAt==null||session.latest.observation.capturedAt==null||observation.capturedAt>session.latest.observation.capturedAt);
+    const rune = observation.visualVerification?.status === 'rune-artwork';
+    const runeWeak = rune && !observation.visualVerification.candidates.some(candidate =>
+      hasRuneGeometry(observation.visualVerification, candidate.cardId, observation.frameId));
+    // Artwork-only fallback is forbidden for these runes. Once the first
+    // attempt expires there is no benefit to waiting through its fallback
+    // interval. Require another fresh frame and discard all prior reads.
+    const runeRetry = rune && !runeWeak && observation.requiresTextConfirmation && session?.expired &&
+      !session.error && now >= session.deadline;
     const retry=session&&!session.conflict&&['unreadable','unavailable'].includes(previousVerdict.status)&&freshFrame&&
-      now-session.startedAt>=this.budget+TEXT_RETRY_DELAY_MS;
+      (runeRetry || now-session.startedAt>=this.budget+TEXT_RETRY_DELAY_MS);
     // Retrying text is not a new physical card. Keep the initial fallback
     // deadline and visual epoch; discard only this attempt's OCR evidence.
     const track = retry && !changed ? session : null;
     if (changed||retry) { this.reset(changedReason||'ocr-retry'); session = null; }
-    const runeWeak=observation.visualVerification?.status==='rune-artwork'&&!observation.visualVerification.candidates.some(candidate=>
-      hasRuneGeometry(observation.visualVerification,candidate.cardId,observation.frameId));
     if(runeWeak&&!session)return {status:'unreadable',reason:'rune-artwork-insufficient',sourceFrameIds:[]};
     if (!session) {
       session = { id: ++this.sequence, context, startedAt: now, lastSeenAt: now, reads: [], attempts: new Set(), queued: null,
         trackId: track?.trackId ?? ++this.trackSequence, trackStartedAt: track?.trackStartedAt ?? now,
         attemptNumber: track ? track.attemptNumber + 1 : 1,
         abort: new AbortController(), expired: false, fingerprint: track?.fingerprint ?? fingerprint, fingerprintSource,motionEpoch,
+        motionContext: frame?.scanMotionContext,
         box: track?.box ?? observation.box, anchorId: track?.anchorId ?? anchorId,
         candidateIds: track?.candidateIds ?? candidates.map((c) => c.card.id) };
       this.session = session;
+      if (frame?.scanMotionContext?.signal) {
+        const owner = session;
+        owner.motionSignal = frame.scanMotionContext.signal;
+        owner.onMotion = () => {
+          if (this.session === owner) this.reset('camera-motion');
+        };
+        owner.motionSignal.addEventListener('abort', owner.onMotion, { once: true });
+      }
       this.expireAt(session,now+this.budget);
       emitScanDiagnostic('ocr-attempt',{sessionId:session.id,trackId:session.trackId,attemptNumber:session.attemptNumber,frameId:observation.frameId});
     }
@@ -101,7 +137,6 @@ export class CardTextVerification {
     }
     session.lastFrameId=observation.frameId;
     session.lastSeenAt = now;
-    if (now >= session.deadline) { session.expired = true; session.abort.abort(); session.queued = null; }
     const frameId = observation.frameId;
     if (!skipRead && !runeWeak && !session.expired && !session.error && !session.conflict && this.verdict(session).status !== 'confirmed' && frameId != null && !session.attempts.has(frameId)) {
       session.queued = { frameId, capturedAt: observation.capturedAt, crop, alternativeCrops, frame, index, hint: candidates[0].card,
@@ -110,16 +145,51 @@ export class CardTextVerification {
     }
     return this.verdict(session);
   }
+  async finishRuneFrame(proof, frame) {
+    const session = this.session, job = this.active;
+    if (!session || session.id !== proof.sessionId || job?.session !== session ||
+        job.frameId !== frame.frameId || proof.status !== 'pending' || proof.confirmedReads !== 1 ||
+        proof.evidenceType !== 'rune-name-set-artwork' || !frame.scanMotionContext) return proof;
+    // Both independent camera frames already exist. Give the second OCR
+    // reading a bounded chance to finish before launching a third ORB pass.
+    // The camera buffer still tracks motion while the detector is idle.
+    const remaining = Math.min(350, session.deadline - this.now());
+    if (remaining <= 0) return proof;
+    let timer, release;
+    const stop = new Promise(resolve => {
+      release = resolve;
+      timer = setTimeout(resolve, remaining);
+      session.abort.signal.addEventListener('abort', release, { once: true });
+    });
+    try { await Promise.race([job.done, stop]); }
+    finally {
+      clearTimeout(timer);
+      session.abort.signal.removeEventListener('abort', release);
+    }
+    if (this.session !== session || session.lastFrameId !== frame.frameId || isScanFrameCancelled(frame)) return null;
+    if (session.expired || this.now() >= session.deadline) return proof;
+    const result = this.verdict(session);
+    if (result.status === 'confirmed' && result.sourceFrameIds.includes(frame.frameId)) {
+      emitScanDiagnostic('ocr-frame-confirmed', { frameId: frame.frameId, sessionId: session.id });
+    }
+    return result;
+  }
   pump() {
     const session = this.session;
     if (this.active || !session?.queued || session.expired || session.error || session.conflict || this.verdict(session).status === 'confirmed') return;
     const job = session.queued; session.queued = null;
+    if (isScanFrameCancelled(job.frame) || this.now() >= session.deadline) return;
     session.attempts.add(job.frameId);
     const startedAt=this.now();
     emitScanDiagnostic('ocr-start',{sessionId:session.id,trackId:session.trackId,frameId:job.frameId,capturedAt:job.capturedAt});
-    const token = {}; this.active = token;
-    Promise.resolve().then(() => this.reader.read(job.crop, { index: job.index, hint: job.hint, alternativeCrops: job.alternativeCrops,
-      runeArtwork:job.runeArtwork,signal: session.abort.signal, deadline: session.deadline })).then((result) => {
+    const token = { session, frameId: job.frameId }; this.active = token;
+    token.done = Promise.resolve().then(() => {
+      // The session may have ended in the same turn that submitted the job.
+      if (this.session !== session || session.abort.signal.aborted || isScanFrameCancelled(job.frame) ||
+          this.now() >= session.deadline) return;
+      return this.reader.read(job.crop, { index: job.index, hint: job.hint, alternativeCrops: job.alternativeCrops,
+        runeArtwork:job.runeArtwork,signal: session.abort.signal, deadline: session.deadline });
+    }).then((result) => {
       if (this.session !== session || session.expired || session.abort.signal.aborted || isScanFrameCancelled(job.frame) || this.now() >= session.deadline) {
         emitScanDiagnostic('ocr-discarded',{sessionId:session.id,trackId:session.trackId,frameId:job.frameId});return;
       }
@@ -137,7 +207,10 @@ export class CardTextVerification {
         reading:{status:result.status,reason:result.reason,cardId:result.cardId,name:result.name,code:result.code,readSet:result.readSet,setConfidence:result.setConfidence,evidenceType:result.evidenceType,
           nameConfidence:result.nameConfidence,codeConfidence:result.codeConfidence,textLayout:result.textLayout,textCropMethod:result.textCropMethod}});
     }).catch((error) => {
-      if (this.session === session && !session.abort.signal.aborted) session.error = 'ocr-unavailable';
+      if (this.session !== session || session.abort.signal.aborted || isScanFrameCancelled(job.frame) || this.now() >= session.deadline) {
+        emitScanDiagnostic('ocr-discarded',{sessionId:session.id,trackId:session.trackId,frameId:job.frameId});return;
+      }
+      session.error = 'ocr-unavailable';
       emitScanDiagnostic('ocr-error',{sessionId:session.id,trackId:session.trackId,frameId:job.frameId,error:String(error?.message||error)});
     }).finally(() => {
       if (this.active === token) this.active = null;
@@ -185,6 +258,12 @@ export class CardTextVerification {
     common.confirmedReads=sourceFrameIds.length;common.requiredReads=photo?1:this.requiredReads;
     if (target && sourceFrameIds.length >= (photo ? 1 : this.requiredReads)) return { ...common, ...lastConfirmed, status: 'confirmed', cardId: target, sourceFrameIds,
       ...(evidenceType==='rune-name-set-artwork'?{sourceArtwork:pair.map(read=>({frameId:read.sourceFrameId,proof:read.artworkProof}))}:{}) };
+    // One complete reading of another printing vetoes the current leader
+    // while fresh. It does not confirm the alternative or permanently latch
+    // a conflict. The next frame can corroborate it or change the leader.
+    if (target && target !== observation.cardData?.id) {
+      return { ...common, status: 'conflict', reason: 'text-conflict', artworkFallbackAllowed: false };
+    }
     if (session.error) return { ...common, status: 'unavailable', reason: session.error };
     if (session.expired) return { ...common, status: 'unreadable', reason: latest?.reason || 'text-unreadable' };
     return { ...common, status: 'pending', reason: 'reading-text' };

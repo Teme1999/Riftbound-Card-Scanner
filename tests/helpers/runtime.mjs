@@ -81,12 +81,27 @@ export function createRuntime({ storage = {}, mocks = {}, globals = {}, developm
   }
   function mount(Component, initialStates = []) {
     const hooks = { states: [...initialStates], cursor: 0, effects: [] };
+    // Component fixtures commit synchronously. Real transactions and recovery
+    // are exercised separately with a fresh IDBFactory for each test.
+    const library = Component.name === 'App' ? {
+      current: load('src/lib/libraryStorage.js').readLegacy(context.localStorage),
+      get draft() { return this.current; },
+      change(transform, onSaved) {
+        const previous = this.current;
+        this.current = transform(previous);
+        if (previous === this.current) return false;
+        onSaved(this.current, previous);
+        return true;
+      },
+      async flush() {},
+    } : undefined;
     return {
+      library,
       render(props = {}) {
         hooks.cursor = 0;
         hooks.effects = [];
         currentHooks = hooks;
-        return Component(props);
+        return Component(library ? { library, ...props } : props);
       },
       runEffects() { return hooks.effects.map((fn) => fn()); },
       states: hooks.states,

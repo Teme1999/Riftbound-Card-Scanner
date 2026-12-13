@@ -1,8 +1,11 @@
+import { matchOrbDescriptors } from './orbMatching.js';
+
 // OpenCV objects stay inside the worker. Every temporary Mat/vector is released;
 // cached descriptors have an explicit LRU owner. No camera pixels are persisted.
 export function createVisualGeometry(cv, { fullRune = false } = {}) {
   const width = 432, height = fullRune ? 600 : 336;
   const orb = new cv.ORB(700, 1.2, 8, 12, 0, 2, cv.ORB_HARRIS_SCORE, 31, 12);
+  let runeTop;
   const matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
   const area = points => Math.abs(points.reduce((sum, p, i) => {
     const q = points[(i + 1) % points.length]; return sum + p.x * q.y - p.y * q.x;
@@ -22,12 +25,16 @@ export function createVisualGeometry(cv, { fullRune = false } = {}) {
     try{
       cv.warpPerspective(source.image,aligned,homography,new cv.Size(width,height),cv.INTER_LINEAR);
       cv.warpPerspective(source.mask,valid,homography,new cv.Size(width,height),cv.INTER_NEAREST);
+      // Mat.data crosses the JS/WASM boundary and constructs a view. Take
+      // each view once after the warps, with no OpenCV allocations in the loop.
+      const refMask = reference.mask.data, refImage = reference.image.data;
+      const alignedMask = valid.data, alignedImage = aligned.data;
       let possible=0;
       for(let y=25;y<575;y+=3)for(let x=35;x<397;x+=3){
-        const i=y*width+x;if(!reference.mask.data[i])continue;
-        const b=reference.image.data[i];if(b<8||b>247)continue;possible++;
-        if(!valid.data[i])continue;
-        const a=aligned.data[i];if(a<8||a>247)continue;
+        const i=y*width+x;if(!refMask[i])continue;
+        const b=refImage[i];if(b<8||b>247)continue;possible++;
+        if(!alignedMask[i])continue;
+        const a=alignedImage[i];if(a<8||a>247)continue;
         add(total,a,b);const row=Math.min(3,Math.floor((y-25)/550*4)),col=Math.min(3,Math.floor((x-35)/362*4));add(tiles[row*4+col],a,b);
       }
       const textured=tiles.map((s,i)=>({...s,i})).filter(s=>s.n>=100&&s.xx/s.n-(s.x/s.n)**2>=16&&s.yy/s.n-(s.y/s.n)**2>=16);
@@ -38,50 +45,81 @@ export function createVisualGeometry(cv, { fullRune = false } = {}) {
     }finally{aligned.delete();valid.delete();}
   };
   const extract = (image, { rune = false } = {}) => {
-    const pixels = cv.matFromImageData(image), gray = new cv.Mat();
-    // The .05-.55 card crop still contains the cost, might and frame. Those
-    // shared graphics can produce dozens of geometrically perfect WRONG
-    // matches. Keep both keypoints AND their descriptor patches inside art.
-    const mask = cv.Mat.zeros(height,width,cv.CV_8UC1);
-    const keys = new cv.KeyPointVector(), descriptors = new cv.Mat();
-    let retainedImage,validMask;
+    let pixels, gray, mask, keys, descriptors;
     try {
+      pixels = cv.matFromImageData(image);
+      gray = new cv.Mat();
+      // The .05-.55 card crop still contains the cost, might and frame. Those
+      // shared graphics can produce dozens of geometrically perfect WRONG
+      // matches. Keep both keypoints AND their descriptor patches inside art.
+      mask = cv.Mat.zeros(height,width,cv.CV_8UC1);
+      keys = new cv.KeyPointVector();
+      descriptors = new cv.Mat();
       cv.rectangle(mask,new cv.Point(35,fullRune||rune ? 25 : 94),new cv.Point(397,fullRune ? 575 : 302),new cv.Scalar(255),-1);
       // Runes have illustration below the ordinary unit-art box. Exclude the
       // title strip, type ornament, frame and collector text from this view.
       if(fullRune)cv.rectangle(mask,new cv.Point(0,400),new cv.Point(width,515),new cv.Scalar(0),-1);
-      cv.cvtColor(pixels, gray, cv.COLOR_RGBA2GRAY); orb.detectAndCompute(gray, mask, keys, descriptors);
+      cv.cvtColor(pixels, gray, cv.COLOR_RGBA2GRAY);
+      // Foil speckle and compression make isolated corners unstable. Keep the
+      // original interior and full-card measurements intact. Only the expanded
+      // top view gets denoised, identically on the camera and every reference.
+      if (rune && !fullRune) {
+        cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 1);
+        // 850 pairs of 32-byte rows plus 12 bytes of output per row fit
+        // in the existing 64 KiB nearest-neighbor workspace.
+        runeTop ??= new cv.ORB(850, 1.2, 8, 12, 0, 2, cv.ORB_HARRIS_SCORE, 31, 12);
+        runeTop.detectAndCompute(gray, mask, keys, descriptors);
+      } else {
+        orb.detectAndCompute(gray, mask, keys, descriptors);
+      }
       const points = Array.from({ length: keys.size() }, (_, i) => ({ ...keys.get(i).pt }));
-      retainedImage=fullRune?gray.clone():null;validMask=fullRune?mask.clone():null;
-      return { points, descriptors, rune, fullRune,image:retainedImage,mask:validMask,dispose: () => {descriptors.delete();retainedImage?.delete();validMask?.delete();} };
-    } catch (error) { descriptors.delete();retainedImage?.delete();validMask?.delete();throw error; }
-    finally { pixels.delete();gray.delete();mask.delete();keys.delete(); }
+      // Full-card registration owns these exact Mats until its descriptor is
+      // released. Transfer ownership only after every extraction step succeeds.
+      const owned = descriptors, retainedImage = fullRune ? gray : null, validMask = fullRune ? mask : null;
+      const result = { points, descriptors, rune, fullRune, image: retainedImage, mask: validMask,
+        dispose: () => { owned.delete(); retainedImage?.delete(); validMask?.delete(); } };
+      descriptors = null;
+      if (fullRune) gray = mask = null;
+      return result;
+    } finally {
+      pixels?.delete(); gray?.delete(); mask?.delete(); keys?.delete(); descriptors?.delete();
+    }
   };
-  const compare = (source, reference, id) => {
-    const empty = { id, good: 0, inliers: 0 };
-    if (source.points.length < 32 || reference.points.length < 32) return empty;
-    const pairs = new cv.DMatchVectorVector(), mask = new cv.Mat();
+  const compare = (source, reference, id, pairs = []) => {
+    if (source.points.length < 32 || reference.points.length < 32) return { id, good: 0, inliers: 0 };
+    const matches = matchOrbDescriptors(cv, matcher, source.descriptors, reference.descriptors);
+    const seen = new Set();
+    for (const {queryIdx, trainIdx, distance} of matches.sort((x, y) => x.distance - y.distance)) {
+      if (seen.has(trainIdx)) continue;
+      seen.add(trainIdx);
+      pairs.push({ p: source.points[queryIdx], q: reference.points[trainIdx], distance });
+    }
+    return estimate(pairs, id, source, reference);
+  };
+  const combine = (ordinary, expanded, full, id, sourceHeight, referenceHeight) => {
+    if (fullRune || ordinary.length < 8 || expanded.length < 8) return null;
+    const pairs = distinctRunePairs(ordinary, expanded, full, sourceHeight, referenceHeight);
+    if (pairs.length === ordinary.length) return null;
+    return estimate(pairs, id, { rune: true });
+  };
+  const estimate = (good, id, source, reference) => {
+    const empty = { id, good: good.length, inliers: 0 };
+    if (good.length < 8) return empty;
+    const mask = new cv.Mat();
     let a, b, homography;
     try {
-      matcher.knnMatch(source.descriptors, reference.descriptors, pairs, 2);
-      const matches = [];
-      for (let i=0;i<pairs.size();i++) {
-        const pair=pairs.get(i);
-        try { if(pair.size()>=2){const m=pair.get(0),n=pair.get(1);if(m.distance<.72*n.distance&&m.distance<=55)matches.push({queryIdx:m.queryIdx,trainIdx:m.trainIdx,distance:m.distance});} }
-        finally { pair.delete(); }
-      }
-      const seen=new Set(),good=matches.sort((x,y)=>x.distance-y.distance).filter(m=>{if(seen.has(m.trainIdx))return false;seen.add(m.trainIdx);return true;});
-      if(good.length<8)return {...empty,good:good.length};
-      a=cv.matFromArray(good.length,1,cv.CV_32FC2,good.flatMap(m=>{const p=source.points[m.queryIdx];return[p.x,p.y];}));
-      b=cv.matFromArray(good.length,1,cv.CV_32FC2,good.flatMap(m=>{const p=reference.points[m.trainIdx];return[p.x,p.y];}));
+      a = cv.matFromArray(good.length, 1, cv.CV_32FC2, good.flatMap(({p}) => [p.x, p.y]));
+      b = cv.matFromArray(good.length, 1, cv.CV_32FC2, good.flatMap(({q}) => [q.x, q.y]));
       cv.setRNGSeed(1827);
       homography=cv.findHomography(a,b,cv.RANSAC,3,mask,1000,.995);
-      if(homography.empty())return {...empty,good:good.length};
-      const h=homography.data64F;
+      if(homography.empty())return empty;
+      // The dense artwork warps below can grow the WASM heap. Preserve the
+      // nine coefficients before taking any more allocating OpenCV calls.
+      const h=Array.from(homography.data64F), inlierMask=mask.data;
       const project=p=>{const z=h[6]*p.x+h[7]*p.y+h[8];return{x:(h[0]*p.x+h[1]*p.y+h[2])/z,y:(h[3]*p.x+h[4]*p.y+h[5])/z};};
       const inside=[],targets=[],errors=[];
-      good.forEach((m,i)=>{if(mask.data[i]){const p=source.points[m.queryIdx],q=reference.points[m.trainIdx],v=project(p);inside.push(p);targets.push(q);errors.push(Math.hypot(v.x-q.x,v.y-q.y));}});
-      if(inside.length<4)return {...empty,good:good.length};
+      good.forEach(({p,q},i)=>{if(inlierMask[i]){const v=project(p);inside.push(p);targets.push(q);errors.push(Math.hypot(v.x-q.x,v.y-q.y));}});
+      if(inside.length<4)return empty;
       const corners=[{x:0,y:0},{x:width,y:0},{x:width,y:height},{x:0,y:height}].map(project);
       const crosses=corners.map((p,i)=>{const q=corners[(i+1)%4],r=corners[(i+2)%4];return(q.x-p.x)*(r.y-q.y)-(q.y-p.y)*(r.x-q.x);});
       const projectedArea=area(corners)/(width*height);
@@ -93,8 +131,31 @@ export function createVisualGeometry(cv, { fullRune = false } = {}) {
       return {id,good:good.length,inliers:inside.length,ratio:inside.length/good.length,
         coverage:hullArea(inside)/(362*maskHeight),referenceCoverage:hullArea(targets)/(362*maskHeight),
         spanX:span('x',362),spanY:span('y',maskHeight),error:errors[Math.floor(errors.length/2)],validProjection,
-        ...(fullRune&&validProjection?{registeredArtwork:registeredArtwork(source,reference,homography),homography:Array.from(h)}:{})};
-    } finally {pairs.delete();mask.delete();a?.delete();b?.delete();homography?.delete();}
+        ...(fullRune&&validProjection?{registeredArtwork:registeredArtwork(source,reference,homography),homography:h}:{})};
+    } finally {mask.delete();a?.delete();b?.delete();homography?.delete();}
   };
-  return {extract,compare,dispose(){orb.delete();matcher.delete();}};
+  return {extract,compare,combine,dispose(){orb.delete();runeTop?.delete();matcher.delete();}};
+}
+
+// The top masks share coordinates. The full view covers 86% of card
+// height instead of 50%, from the same origin. Map pixel centres and
+// exclude everything below the shared illustration in BOTH images.
+export function distinctRunePairs(ordinary, expanded, full, sourceHeight, referenceHeight) {
+  // Both drawImage calls round the native crop height before resizing.
+  // Reference and camera heights can differ even at identical aspect ratios.
+  const scale = h => 336 * Math.round(h * .86) / (600 * Math.round(h * .5));
+  const sourceScale = scale(sourceHeight), referenceScale = scale(referenceHeight);
+  const convert = (p, factor) => ({ x: p.x, y: (p.y + .5) * factor - .5 });
+  const extra = full.map(({p, q, distance}) => ({
+    p: convert(p, sourceScale), q: convert(q, referenceScale), distance,
+  })).filter(({p, q}) => p.y >= 25 && p.y <= 302 && q.y >= 25 && q.y <= 302);
+
+  // Retain original pairs. Add new matches in Hamming distance order
+  // only if neither endpoint repeats a corner within two pixels.
+  const close = (a, b) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2 <= 4;
+  const kept = [...ordinary];
+  for (const pair of [...expanded, ...extra].sort((a, b) => a.distance - b.distance)) {
+    if (!kept.some(other => close(other.p, pair.p) || close(other.q, pair.q))) kept.push(pair);
+  }
+  return kept;
 }

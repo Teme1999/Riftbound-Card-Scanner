@@ -1,8 +1,10 @@
+import { cropCardBox } from './scanGeometry.js';
 import { resolveCardData } from './cardData.js';
 import { MIN_SIMILARITY_GAP, readCanvasQuality } from './scanQuality.js';
 import { MIN_LOCAL_ARTWORK_SIMILARITY, hasLocalArtworkSupport, artworkDetailScore } from './localArtwork.js';
 import { assessScanAcceptance } from './scanAcceptance.js';
 import { rectifyArtworkTextCrop } from './cardArtworkRegistration.js';
+import { printingRivals } from './cardVisualProof.js';
 
 function decide(result, options = {}) {
   const acceptanceDecision = assessScanAcceptance(result, options);
@@ -31,18 +33,7 @@ export function portraitCardCanvas(canvas) {
   return canvas.width > canvas.height ? rotateCardCanvas(canvas) : canvas;
 }
 
-export function cropCardBox(source, { cx, cy, w, h, angle }) {
-  const size = Math.ceil(Math.hypot(w, h)) + 4;
-  const big = document.createElement('canvas');
-  big.width = size; big.height = size;
-  const ctx = big.getContext('2d');
-  ctx.translate(size / 2, size / 2); ctx.rotate(-angle);
-  ctx.drawImage(source, -cx, -cy);
-  const crop = document.createElement('canvas');
-  crop.width = Math.max(1, Math.round(w)); crop.height = Math.max(1, Math.round(h));
-  crop.getContext('2d').drawImage(big, size / 2 - w / 2, size / 2 - h / 2, w, h, 0, 0, w, h);
-  return portraitCardCanvas(crop);
-}
+export { cropCardBox };
 
 // Photo review retains its quarter-turn retry and actual scores. Camera mode
 // keeps the existing single portrait comparison when enhancements are disabled.
@@ -72,7 +63,9 @@ export function buildRecognitionResult(match, quality, minSimilarity = 0.9, base
   const similarityGap = match.similarity - (match.secondBestSim ?? 0);
   const strong = match.similarity >= threshold;
   const matched = !base.geometryConflict && quality?.acceptable === true && strong && similarityGap >= MIN_SIMILARITY_GAP;
-  return decide({ ...base, cardData: resolveCardData(match.card), similarity: match.similarity,
+  const ambiguousPrinting = match.ambiguousPrinting || base.visualVerification?.reason === 'printing-needs-text';
+  return decide({ ...base, ...(ambiguousPrinting ? { ambiguousPrinting: true, requiresTextConfirmation: true } : {}),
+    cardData: resolveCardData(match.card), similarity: match.similarity,
     colorSimilarity: match.colorSimilarity, structureSimilarity: match.structureSimilarity,
     localStructureSimilarity: match.localStructureSimilarity,
     alignedArtworkSimilarity: match.alignedArtworkSimilarity, artworkAlignment: match.artworkAlignment,
@@ -131,16 +124,37 @@ export function chooseArtworkCrop(original, refined, minSimilarity = .9) {
   return { ...(better ? refined : original), geometryConflict };
 }
 
+// A worker-backed camera can start this read-only step while the detector
+// checks another scale. No text tracking, rectification or publication here.
+export async function inspectCameraCrop({ source, detection, matcher, setFilter, visualVerifier, isCurrent }) {
+  const original = portraitCardCanvas(detection.cropCanvas || cropCardBox(source, detection.box));
+  const quality = readCanvasQuality(original);
+  const visual = quality.acceptable && visualVerifier
+    ? await visualVerifier.verify(original, { matcher, setFilter, frameId: source?.frameId, isCurrent })
+    : null;
+  return { source, box: detection.box, original, quality, visual };
+}
+
 // Stable injection points keep either enhancement usable without the other.
 export async function recognizeCard({ source, detection, matcher, setFilter, photo = false,
-  cropRefiner = null, observation = {}, minSimilarity = 0.9, candidates = false, textCorroboration = null, visualVerifier = null, visualOnly = false }) {
-  const original = portraitCardCanvas(detection.cropCanvas || cropCardBox(source, detection.box));
-  let crop = original, quality = photo && !cropRefiner && !candidates ? null : readCanvasQuality(original);
+  cropRefiner = null, observation = {}, minSimilarity = 0.9, candidates = false, textCorroboration = null, visualVerifier = null,
+  inspection = null, visualOnly = false, afterCardChange = false, isCurrent = () => true }) {
+  if (!isCurrent()) return null;
+  let original, quality, visual;
+  if (photo) {
+    original = portraitCardCanvas(detection.cropCanvas || cropCardBox(source, detection.box));
+    quality = cropRefiner || candidates ? readCanvasQuality(original) : null;
+  } else {
+    const checked = source && detection.box && inspection?.source === source && inspection.box === detection.box ? inspection :
+      await inspectCameraCrop({ source, detection, matcher, setFilter, visualVerifier, isCurrent });
+    if (!isCurrent()) return null;
+    ({ original, quality, visual } = checked);
+  }
+  let crop = original;
   const trackingFingerprint = quality?.fingerprint;
   const areaSampling = Boolean(cropRefiner || candidates);
   let visualVerification;
-  if (!photo && quality?.acceptable && visualVerifier) {
-    const visual = await visualVerifier.verify(original, { matcher, setFilter, frameId: source.frameId });
+  if (visual) {
     visualVerification = visual?.proof;
     if (visual?.match && visualVerification?.status === 'verified') return {
       crop: original, original, textCrop: original, alternateTextCrops: [], trackingFingerprint,
@@ -159,13 +173,35 @@ export async function recognizeCard({ source, detection, matcher, setFilter, pho
     }
   }
   if (visualOnly) return null;
+  // A hand or a partial card can score highly on color while every reference
+  // fails the independent keypoint comparison. Only the first live comparison
+  // after a swap may defer fallback. The next frame gets the normal pipeline.
+  const firstComparison = afterCardChange && !photo && !textCorroboration && source?.frameId != null &&
+    visualVerification?.sourceFrameId === source.frameId;
+  const noKeypoints = visualVerification?.status === 'unconfirmed' &&
+    visualVerification.reason === 'insufficient-geometry' && visualVerification.inliers === 0 &&
+    visualVerification.allReferencesAvailable && visualVerification.comparedCandidates >= 2;
+  const completeRune = visualVerification?.status === 'rune-artwork' && visualVerification.completeFamily &&
+    visualVerification.candidates?.length >= 2;
+  const noRuneSupport = completeRune && visualVerification.candidates.every(c => (c.maxInliers ?? c.inliers) === 0);
+  if (firstComparison && (noKeypoints || noRuneSupport)) {
+    return { quality, visualVerification, deferredAfterChange: true, retryReason: 'no-keypoint-support' };
+  }
   let match = !photo && !quality.acceptable ? null : identifyArtwork(original, matcher, { setFilter, photo, candidates, areaSampling });
+  // The fallback can rank a card outside the rune family that the worker
+  // actually compared. Without detail support or even a lead in similarity,
+  // wait for fresh pixels once before showing that printing or starting OCR.
+  if (firstComparison && completeRune && match?.card && !hasLocalArtworkSupport(match) &&
+      match.similarity < match.secondBestSim && !visualVerification.candidates.some(c => c.cardId === match.card.id)) {
+    return { quality, visualVerification, deferredAfterChange: true, retryReason: 'unsupported-rune-family' };
+  }
   // A fresh printed identity plus current original-crop detail can avoid
   // repeating four homographies while the second OCR frame is being read.
   // These frames are TEXT ONLY: they never qualify for artwork fallback.
   const requiresTextConfirmation=Boolean(visualVerification?.status==='rune-artwork'&&match?.card.type==='rune')||Boolean(!photo&&cropRefiner&&candidates&&quality.acceptable&&textCorroboration?.cardId===match?.card?.id&&hasLocalArtworkSupport(match)&&
     !buildRecognitionResult(match,quality,minSimilarity).matched);
   let refinement = requiresTextConfirmation ? {status:'deferred',reason:'fresh-text-local-artwork'} : cropRefiner && quality.acceptable ? await cropRefiner(source, detection.box, original) : null;
+  if (!isCurrent()) return null;
   const refinements = refinement ? [refinement, ...(refinement.alternatives || [])].slice(0, 4) : [];
   const evaluated = [{ crop: original, quality, match, cropMethod: 'obb' }];
   let geometryConflict = false;
@@ -201,6 +237,12 @@ export async function recognizeCard({ source, detection, matcher, setFilter, pho
   }
   const alternateTextCrops = evaluated.filter(value => value.refinement).sort((a, b) =>
     Number(b.crop === crop) - Number(a.crop === crop) || artworkDetailScore(b.match) - artworkDetailScore(a.match)).map(value => value.crop);
-  return { crop, original, textCrop, alternateTextCrops, trackingFingerprint, match, quality, geometryConflict,requiresTextConfirmation,visualVerification,
+  // A set selection restricts output, never the competing printings. Check the
+  // final crop even when the visual worker was unavailable or this is a photo.
+  // A successful geometric comparison already returned above.
+  const ambiguousPrinting = printingRivals(match?.card, matcher?.cards).length > 0;
+  if (ambiguousPrinting) match = { ...match, ambiguousPrinting: true };
+  return { crop, original, textCrop, alternateTextCrops, trackingFingerprint, match, quality, geometryConflict,
+    requiresTextConfirmation: requiresTextConfirmation || ambiguousPrinting, visualVerification,
     cropMethod: crop === original ? 'obb' : 'perspective', artworkSampling: areaSampling ? 'area' : 'canvas', refinement, ...observation, minSimilarity };
 }

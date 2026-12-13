@@ -1,8 +1,8 @@
 {
   "name": "riftbound-scanner",
   "private": true,
-  "version": "26.10.3001",
-  "releaseVersion": "2026.10.30.1",
+  "version": "26.12.1301",
+  "releaseVersion": "2026.12.13.1",
   "license": "MIT",
   "homepage": "https://github.com/Teme1999/Riftbound-Card-Scanner",
   "repository": {
@@ -11,8 +11,11 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node --test tests/collection.test.mjs tests/scanner.test.mjs tests/quality.test.mjs tests/database.test.mjs tests/prices.test.mjs tests/updater.test.mjs tests/release.test.mjs tests/sound.test.mjs tests/matching.test.mjs tests/perspective.test.mjs tests/text-verification.test.mjs tests/debug-scans.test.mjs tests/scan-recording.test.mjs tests/visual-verification.test.mjs tests/runes.test.mjs",
-    "test:release": "node --test tests/release.test.mjs",
+    "test": "node scripts/build-orb-kernel.mjs --check && node --test tests/orb-matching.test.mjs tests/recording-frames.test.mjs tests/recording-metrics.test.mjs tests/library.test.mjs tests/backup.test.mjs tests/collection.test.mjs tests/scanner.test.mjs tests/quality.test.mjs tests/database.test.mjs tests/prices.test.mjs tests/updater.test.mjs tests/release.test.mjs tests/release-version.test.mjs tests/sound.test.mjs tests/matching.test.mjs tests/perspective.test.mjs tests/text-verification.test.mjs tests/debug-scans.test.mjs tests/scan-recording.test.mjs tests/visual-verification.test.mjs tests/runes.test.mjs",
+    "test:frames": "npm run check:assets && node scripts/test-recording-frames.mjs",
+    "test:recording": "npm run check:assets && node scripts/test-recording.mjs",
+    "test:playback": "npm run check:assets && node scripts/test-playback.mjs",
+    "test:release": "node --test tests/release.test.mjs tests/release-version.test.mjs",
     "test:cards": "node --test tests/card-assets.test.mjs",
     "check:assets": "node scripts/check-runtime-assets.mjs",
     "check": "npm test && npm run test:cards && npm run tauri:build-ui && npm run desktop:check && npm run desktop:test",
@@ -39,9 +42,12 @@
     "@tauri-apps/cli": "^2.11.1",
     "@vitejs/plugin-react": "^4.2.1",
     "autoprefixer": "^10.4.17",
+    "fake-indexeddb": "^6.2.9",
+    "playwright-core": "^1.66.0",
     "postcss": "^8.4.35",
     "tailwindcss": "^3.4.1",
-    "vite": "^5.4.0",
-    "vite-plugin-static-copy": "^1.0.6"
+    "vite": "^7.3.8",
+    "vite-plugin-static-copy": "^3.4.0",
+    "wabt": "1.0.37"
   }
 }

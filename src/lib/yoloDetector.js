@@ -1,11 +1,16 @@
 import * as ort from 'onnxruntime-web/wasm';
 import { resolveAppUrl } from './runtime.js';
-import { getDetectorLetterbox, selectGuideDetection } from './scanGeometry.js';
+import { getDetectorLetterbox, selectGuideDetection, cropCardBox } from './scanGeometry.js';
+import { isScanFrameCancelled } from './scanQuality.js';
+import { createDetectorWorker } from './detectorWorker.js';
 
 const MODEL_URLS = {
   normal: resolveAppUrl('/models/yolo11n-obb-riftbound.onnx'),
   quantized: resolveAppUrl('/models/yolo11n-obb-riftbound-q8.onnx'),
 };
+// Rotate only the retry after complete misses in a continuous camera view.
+// Always start with the trained context and return to native scale regularly.
+const RETRY_SCALES = [1, .7, .925];
 
 ort.env.wasm.wasmPaths = resolveAppUrl('/ort/');
 ort.env.wasm.numThreads = 1;
@@ -35,6 +40,7 @@ function getSourceSize(source) {
 class YOLODetector {
   constructor() {
     this.onnxSession = null;
+    this.loadGeneration = 0;
     this.state = DetectorState.UNLOADED;
     this.inputSize = 640;
     this.confidenceThreshold = 0.75;
@@ -45,42 +51,71 @@ class YOLODetector {
   }
 
   async initialize(modelPreference = 'quantized') {
+    const generation = ++this.loadGeneration;
+    this.missedView = null;
     this.state = DetectorState.LOADING;
+    let candidate;
     this.modelPreference = modelPreference === 'normal' ? 'normal' : 'quantized';
 
     try {
       const modelUrl = MODEL_URLS[this.modelPreference];
       debugLog('[YOLO] Loading ONNX model:', modelUrl);
 
-      this.onnxSession = await ort.InferenceSession.create(modelUrl, {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'all',
-      });
-
-      this.state = DetectorState.WARMING;
-      await this._warmup();
+      if (!this.disableWorker && typeof Worker !== 'undefined') {
+        try {
+          candidate = await createDetectorWorker(modelUrl, resolveAppUrl('/ort/'));
+          if (this.loadGeneration !== generation) return;
+          this.state = DetectorState.WARMING;
+          await this._warmup(candidate);
+        } catch (error) {
+          await this._release(candidate);
+          candidate = null;
+          if (this.loadGeneration !== generation) return;
+          this.disableWorker = true;
+          console.warn('[YOLO] Using local inference after worker setup failed', error);
+        }
+      }
+      if (!candidate) {
+        candidate = await ort.InferenceSession.create(modelUrl, {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'all',
+        });
+        if (this.loadGeneration !== generation) return;
+        this.state = DetectorState.WARMING;
+        await this._warmup(candidate);
+      }
+      if (this.loadGeneration !== generation) return;
+      const previous = this.onnxSession;
+      this.onnxSession = candidate;
+      candidate = null;
+      this._warmupComplete = true;
+      if (previous) void this._release(previous);
 
       this.state = DetectorState.READY;
       debugLog('[YOLO] Detector ready:', this.modelPreference);
     } catch (error) {
+      if (this.loadGeneration !== generation) return;
       this.state = DetectorState.ERROR;
       const message = error?.message || String(error);
       throw new Error(`Failed to load ONNX detector model from /models/: ${message}`);
+    } finally {
+      if (candidate) await this._release(candidate);
     }
   }
 
-  async _warmup() {
-    if (!this.onnxSession) {
-      throw new Error('ONNX detector session is not initialized.');
-    }
+  async _release(session) {
+    try { await session?.release?.(); }
+    catch (error) { console.warn('[YOLO] Could not release model', error); }
+  }
+
+  async _warmup(session) {
 
     const dummyData = new Float32Array(this.inputSize * this.inputSize * 3).fill(0.5);
     const dummyTensor = new ort.Tensor('float32', dummyData, [1, 3, this.inputSize, this.inputSize]);
-    await this.onnxSession.run({ images: dummyTensor });
-    this._warmupComplete = true;
+    await session.run({ images: dummyTensor });
   }
 
-  async detect(source, { allowProposals = false } = {}) {
+  async detect(source, { allowProposals = false, inspectProposal, isCurrent = () => true } = {}) {
     if (this.state !== DetectorState.READY || !this.onnxSession) {
       return [];
     }
@@ -90,47 +125,129 @@ class YOLODetector {
       return [];
     }
 
-    if (!source.scanRegion) return this._onnxDetect(source, width, height);
+    if (!source.scanRegion) return this._onnxDetect(source, width, height, 1, isCurrent);
     // A tight camera ROI can make a close card larger than the detector's
-    // training distribution. Leave context, then retry at the original scale
-    // only when the guide contains no detection. Matching still crops natively.
+    // training distribution. Leave context, then retry only when the guide
+    // contains no primary detection. Matching still crops natively.
+    const generation = this.loadGeneration;
+    const previous = this.missedView;
+    this.missedView = null;
     const detections = await this._onnxDetect(source, width, height, 0.85);
+    // The camera can advance or the model can change during inference. Never
+    // pay for a second pass on an invalid frame or combine two model outputs.
+    if (generation !== this.loadGeneration || isScanFrameCancelled(source) || !isCurrent()) return [];
     if(selectGuideDetection(detections, source.scanRegion.guide))return detections;
-    const native=await this._onnxDetect(source,width,height);
-    if(selectGuideDetection(native,source.scanRegion.guide)||!allowProposals)return native;
+    // Single-threaded ORT can resolve without yielding to the camera timer.
+    // Give motion and configuration changes a chance to cancel a costly retry.
+    if (source.scanMotionContext && !this.onnxSession?.workerBacked) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (generation !== this.loadGeneration || isScanFrameCancelled(source) || !isCurrent()) return [];
+    }
+    const { scanMotionContext: context, scanMotionEpoch: epoch, capturedAt, frameId } = source;
+    const track = allowProposals && context && context.epoch === epoch && !source.scanMoving &&
+      Number.isFinite(capturedAt) && Number.isFinite(frameId);
+    // A foil surface can stay invisible at the same two scales for seconds.
+    // Spend the existing second inference on another scale, never a third
+    // pass. Keep the native retry when this frame already has a proposal.
+    const firstProposal = selectGuideDetection(detections.proposals || [], source.scanRegion.guide);
+    const retry = track && previous?.context === context && previous.epoch === epoch &&
+      previous.generation === generation && previous.frameId < frameId &&
+      capturedAt > previous.capturedAt && capturedAt - previous.capturedAt <= 1000 &&
+      !firstProposal ? previous.next : 0;
+    const inference = this._onnxDetect(source, width, height, RETRY_SCALES[retry]);
+    // Start artwork verification only on a stable camera frame while the
+    // other worker checks the native scale. The retry still has priority.
+    if (track && firstProposal && inspectProposal && this.onnxSession?.workerBacked) {
+      inspectProposal(this._withCrop({ ...firstProposal, detectorProposal: true }, source, width, height));
+    }
+    const fallback = await inference;
+    if (generation !== this.loadGeneration || isScanFrameCancelled(source) || !isCurrent()) return [];
+    if(selectGuideDetection(fallback,source.scanRegion.guide)||!allowProposals)return fallback;
     // Borderless art may lack a confident detector box. Preserve its actual
     // score and require independent visual/text verification downstream.
-    const proposals=this._nmsOBB([...(detections.proposals||[]),...(native.proposals||[])])
+    const proposals=this._nmsOBB([...(detections.proposals||[]),...(fallback.proposals||[])])
       .filter(proposal=>selectGuideDetection([proposal],source.scanRegion.guide)).slice(0,3);
-    return proposals.map(proposal=>({...proposal,detectorProposal:true,
-      cropCanvas:this._cropRotated(source,width,height,proposal.box.cx,proposal.box.cy,proposal.box.w,proposal.box.h,proposal.box.angle)}));
+    if (track && !proposals.length) this.missedView = {
+      context, epoch, capturedAt, frameId, generation, next: (retry + 1) % RETRY_SCALES.length,
+    };
+    return proposals.map(proposal => this._withCrop({ ...proposal, detectorProposal: true }, source, width, height));
   }
 
-  async _onnxDetect(source, srcW, srcH, contextScale = 1) {
+  _withCrop(detection, source, width, height) {
+    // Defer pixel work until a surviving box is actually selected for matching.
+    const { cx, cy, w, h, angle } = detection.box;
+    Object.defineProperty(detection, 'cropCanvas', {
+      configurable: true,
+      get: () => {
+        const value = this._cropRotated(source, width, height, cx, cy, w, h, angle);
+        Object.defineProperty(detection, 'cropCanvas', { value });
+        return value;
+      },
+    });
+    return detection;
+  }
+
+  async _onnxDetect(source, srcW, srcH, contextScale = 1, retryPhotoIfCurrent) {
     const { scale, newW, newH, padX, padY } = getDetectorLetterbox(srcW, srcH, this.inputSize, contextScale);
 
-    const canvas = document.createElement('canvas');
-    canvas.width = this.inputSize;
-    canvas.height = this.inputSize;
-    const ctx = canvas.getContext('2d');
+    const canvas = this.inputCanvas ??= document.createElement('canvas');
+    if (canvas.width !== this.inputSize) canvas.width = this.inputSize;
+    if (canvas.height !== this.inputSize) canvas.height = this.inputSize;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
     ctx.fillStyle = '#727272';
     ctx.fillRect(0, 0, this.inputSize, this.inputSize);
     ctx.drawImage(source, 0, 0, srcW, srcH, padX, padY, newW, newH);
 
-    const imageData = ctx.getImageData(0, 0, this.inputSize, this.inputSize);
-    const data = imageData.data;
-    const inputData = new Float32Array(3 * this.inputSize * this.inputSize);
+    // Keep the original draw and alpha blending. Read the complete projected
+    // rectangle, including fractional edge pixels and a one-pixel guard band.
+    // Outside that band every channel is the opaque letterbox grey.
+    const left = Math.max(0, Math.floor(padX) - 1);
+    const top = Math.max(0, Math.floor(padY) - 1);
+    const width = this.inputSize - 2 * left, bottom = this.inputSize - top;
+    const data = ctx.getImageData(left, top, width, bottom - top).data;
     const planeSize = this.inputSize * this.inputSize;
-
-    for (let i = 0; i < planeSize; i += 1) {
-      inputData[i] = data[i * 4] / 255.0;
-      inputData[planeSize + i] = data[i * 4 + 1] / 255.0;
-      inputData[2 * planeSize + i] = data[i * 4 + 2] / 255.0;
+    const inputData = this.inputBuffer?.length === 3 * planeSize ? this.inputBuffer : new Float32Array(3 * planeSize);
+    this.inputBuffer = null; // Another invocation may overlap session.run().
+    if (left || top) inputData.fill(114 / 255);
+    let pixel = 0;
+    for (let y = top; y < bottom; y++) {
+      const start = y * this.inputSize + left;
+      for (let i = start; i < start + width; i++, pixel += 4) {
+        inputData[i] = data[pixel] / 255;
+        inputData[planeSize + i] = data[pixel + 1] / 255;
+        inputData[2 * planeSize + i] = data[pixel + 2] / 255;
+      }
     }
 
     const tensor = new ort.Tensor('float32', inputData, [1, 3, this.inputSize, this.inputSize]);
-    const results = await this.onnxSession.run({ images: tensor });
+    const generation = this.loadGeneration;
+    const session = this.onnxSession;
+    let results;
+    try {
+      results = await session.run({ images: tensor });
+    } catch (error) {
+      if (generation !== this.loadGeneration) return [];
+      if (!session.workerBacked) throw error;
+      // Retire the broken worker even if creating the local model fails.
+      this.disableWorker = true;
+      this.onnxSession = null;
+      this._warmupComplete = false;
+      void this._release(session);
+      console.warn('[YOLO] Recovering from background inference failure', error);
+      const recovery = this.initialize(this.modelPreference);
+      const recoveryGeneration = this.loadGeneration;
+      await recovery;
+      // The tensor may be detached, but an uploaded photo can be drawn
+      // afresh once. Live scans must wait for a new camera observation.
+      if (recoveryGeneration !== this.loadGeneration || !retryPhotoIfCurrent?.() ||
+          source.scanMotionContext || source.frameId != null || source.videoWidth || isScanFrameCancelled(source)) return [];
+      return this._onnxDetect(source, srcW, srcH, contextScale);
+    } finally {
+      const reusable = results?.recycledInput ?? inputData;
+      if (generation === this.loadGeneration && reusable.byteLength) this.inputBuffer = reusable;
+    }
+    if (generation !== this.loadGeneration) return [];
     const output = results.output0 || results[Object.keys(results)[0]];
     const outputData = output.data;
 
@@ -154,48 +271,16 @@ class YOLODetector {
         if(ratio>=.5&&ratio<=.94)proposals.push({box:{cx,cy,w,h,angle},confidence:conf});
         continue;
       }
-      const cropCanvas = this._cropRotated(source, srcW, srcH, cx, cy, w, h, angle);
-
-      detections.push({
-        box: { cx, cy, w, h, angle },
-        confidence: conf,
-        cropCanvas,
-      });
+      detections.push({ box: { cx, cy, w, h, angle }, confidence: conf });
     }
 
-    const primary=this._nmsOBB(detections);
+    const primary = this._nmsOBB(detections).map(item => this._withCrop(item, source, srcW, srcH));
     Object.defineProperty(primary,'proposals',{value:this._nmsOBB(proposals)});
     return primary;
   }
 
   _cropRotated(source, sourceWidth, sourceHeight, cx, cy, w, h, angle) {
-    const diag = Math.sqrt(sourceWidth * sourceWidth + sourceHeight * sourceHeight);
-    const big = document.createElement('canvas');
-    big.width = Math.ceil(diag);
-    big.height = Math.ceil(diag);
-    const bctx = big.getContext('2d');
-    const bcx = big.width / 2;
-    const bcy = big.height / 2;
-    bctx.translate(bcx, bcy);
-    bctx.rotate(-angle);
-    bctx.drawImage(source, -cx, -cy);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(w));
-    canvas.height = Math.max(1, Math.round(h));
-    canvas.getContext('2d').drawImage(big, bcx - w / 2, bcy - h / 2, w, h, 0, 0, w, h);
-    if (canvas.width <= canvas.height) return canvas;
-    // OBB axes are interchangeable: an upright card may be returned with its
-    // long edge as width and an angle near 90 degrees. Reference artwork is
-    // portrait, so undo that extra quarter-turn before quality/matching.
-    const portrait = document.createElement('canvas');
-    portrait.width = canvas.height;
-    portrait.height = canvas.width;
-    const ctx = portrait.getContext('2d');
-    ctx.translate(portrait.width / 2, portrait.height / 2);
-    ctx.rotate(Math.PI / 2);
-    ctx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
-    return portrait;
+    return cropCardBox(source, { cx, cy, w, h, angle });
   }
 
   _nmsOBB(detections) {
@@ -233,11 +318,12 @@ class YOLODetector {
   }
 
   dispose() {
-    const session = this.onnxSession;
+    this.loadGeneration++;
+    this.missedView = null;
+    void this._release(this.onnxSession);
     this.onnxSession = null;
-    if (typeof session?.release === 'function') {
-      void session.release();
-    }
+    this.inputCanvas = null;
+    this.inputBuffer = null;
     this.state = DetectorState.UNLOADED;
     this._warmupComplete = false;
   }

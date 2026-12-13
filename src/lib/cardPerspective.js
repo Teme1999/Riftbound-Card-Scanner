@@ -176,15 +176,26 @@ export function warpCard(image, quad, maxWidth = 720) {
   const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   const width = Math.max(2, Math.min(maxWidth, Math.round((distance(quad[0], quad[1]) + distance(quad[3], quad[2])) / 2)));
   const height = Math.round(width * 88 / 63), data = new Uint8ClampedArray(width * height * 4);
-  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-    const p = projectCardPoint(matrix, x / (width - 1), y / (height - 1));
-    if (!Number.isFinite(p.x + p.y) || p.x < 0 || p.y < 0 || p.x > image.width - 1 || p.y > image.height - 1) return null;
-    const ix = Math.floor(p.x), iy = Math.floor(p.y), dx = p.x - ix, dy = p.y - iy;
-    const at = (py, px) => (Math.min(image.height - 1, py) * image.width + Math.min(image.width - 1, px)) * 4;
-    const a = at(iy, ix), b = at(iy, ix + 1), c = at(iy + 1, ix), d = at(iy + 1, ix + 1), dest = (y * width + x) * 4;
-    for (let ch = 0; ch < 3; ch++) data[dest + ch] = (image.data[a + ch] * (1 - dx) + image.data[b + ch] * dx) * (1 - dy) +
-      (image.data[c + ch] * (1 - dx) + image.data[d + ch] * dx) * dy;
-    data[dest + 3] = 255;
+  const [m00, m01, m02, m10, m11, m12, m20, m21] = matrix;
+  const source = image.data, stride = image.width * 4;
+  const lastX = image.width - 1, lastY = image.height - 1;
+  for (let y = 0; y < height; y++) {
+    const v = y / (height - 1), row = y * width;
+    // Keep the addition order of projectCardPoint for exact boundary checks and rounding.
+    const rowX = m01 * v, rowY = m11 * v, rowScale = m21 * v;
+    for (let x = 0; x < width; x++) {
+      const u = x / (width - 1), scale = m20 * u + rowScale + 1;
+      const px = (m00 * u + rowX + m02) / scale, py = (m10 * u + rowY + m12) / scale;
+      if (!Number.isFinite(px + py) || px < 0 || py < 0 || px > lastX || py > lastY) return null;
+      const ix = Math.floor(px), iy = Math.floor(py), dx = px - ix, dy = py - iy;
+      const left = 1 - dx, top = 1 - dy, rightStep = ix === lastX ? 0 : 4;
+      const a = iy * stride + ix * 4, b = a + rightStep;
+      const c = iy === lastY ? a : a + stride, d = c + rightStep;
+      const dest = (row + x) * 4;
+      for (let ch = 0; ch < 3; ch++) data[dest + ch] = (source[a + ch] * left + source[b + ch] * dx) * top +
+        (source[c + ch] * left + source[d + ch] * dx) * dy;
+      data[dest + 3] = 255;
+    }
   }
   return { data, width, height };
 }

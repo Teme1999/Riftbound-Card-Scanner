@@ -10,12 +10,12 @@ import { CardTextIndex } from '../../lib/cardTextIdentity.js';
 import { recognizeCard, buildRecognitionResult, applyTextVerification, matchFromRanking } from '../../lib/cardRecognition.js';
 import { getDetector } from '../../lib/yoloDetector.js';
 import { getMatcher, filterCardsBySet } from '../../lib/cardMatcher.js';
-import { downloadCSV, validateForExport } from '../../lib/csvExporter.js';
+import { downloadCSV, getExportWarning, validateForExport } from '../../lib/csvExporter.js';
 import { formatPrice, getPriceValue as getRecordPriceValue } from '../../lib/priceFormat.js';
 import { isFoilOnly } from '../../data/sampleCards.js';
 import { resolveCardData } from '../../lib/cardData.js';
 import { createCardEntry, matchesPendingScan } from '../../lib/collection.js';
-import { getSelectedDetectionEntries } from '../../lib/scanEntries.js';
+import { canUseDetection, getSelectedDetectionEntries } from '../../lib/scanEntries.js';
 
 const PENDING_SORT_OPTIONS = [
   { value: 'original', label: 'Original' },
@@ -142,21 +142,33 @@ export default function ScanTab({
   const desktopDetectionRefs = useRef([]);
   const originalImageRef = useRef(null);
   const photoEpochRef = useRef(0);
-  useEffect(() => () => { photoEpochRef.current++; textVerifier?.reset(); }, [textVerifier, cropRefiner, scanSetFilter]);
+  const photoUrlRef = useRef(null);
+  const textIndexRef = useRef(null);
+  const releasePhotoUrl = useCallback(() => {
+    if (photoUrlRef.current) URL.revokeObjectURL(photoUrlRef.current);
+    photoUrlRef.current = null;
+  }, []);
+  useEffect(() => () => {
+    photoEpochRef.current++;
+    releasePhotoUrl();
+    textVerifier?.reset();
+  }, [textVerifier, cropRefiner, scanSetFilter, releasePhotoUrl]);
   useEffect(() => { setIsProcessing(false); }, [textVerifier, cropRefiner, scanSetFilter]);
 
   const totalPending = pendingCards.reduce((sum, c) => sum + c.quantity, 0);
-  const totalPendingValue = pendingCards.reduce((sum, card) => {
-    const priceRecord = priceByCardId?.get(card.cardData.id);
-    const priceValue = getRecordPriceValue(priceRecord);
-
-    if (!Number.isFinite(priceValue)) {
-      return sum;
+  const { pricedCopies, totalPendingValue } = useMemo(() => {
+    let pricedCopies = 0, totalPendingValue = 0;
+    for (const card of pendingCards) {
+      const price = getRecordPriceValue(priceByCardId?.get(card.cardData.id));
+      if (!Number.isFinite(price)) continue;
+      pricedCopies += card.quantity;
+      totalPendingValue += price * card.quantity;
     }
-
-    return sum + (priceValue * card.quantity);
-  }, 0);
-  const totalPendingValueLabel = formatPrice(totalPendingValue, priceCurrency, priceExchangeRates) || (priceCurrency === 'USD' ? '$0.00' : '€0.00');
+    return { pricedCopies, totalPendingValue };
+  }, [pendingCards, priceByCardId]);
+  const totalPendingValueLabel = pricedCopies
+    ? formatPrice(totalPendingValue, priceCurrency, priceExchangeRates)
+    : 'No prices';
 
   const recentPendingCards = useMemo(() => {
     if (recentPendingScanEvents.length > 0) {
@@ -231,11 +243,11 @@ export default function ScanTab({
 
   const handleManualAdd = useCallback(() => {
     if (!manualSelectedCard || !onAddPendingCard) return;
-    onAddPendingCard(manualSelectedCard, {
+    const accepted = onAddPendingCard(manualSelectedCard, {
       quantity: manualQuantity,
       foil: manualFoil,
     });
-    clearManualSelection();
+    if (accepted !== false) clearManualSelection();
   }, [clearManualSelection, manualFoil, manualQuantity, manualSelectedCard, onAddPendingCard]);
 
   const manualAddPanel = (
@@ -332,16 +344,14 @@ export default function ScanTab({
                 inputMode="numeric"
                 value={manualQuantity}
                 onChange={(e) => {
-                  const nextValue = parseInt(e.target.value, 10);
-                  if (!Number.isNaN(nextValue)) {
-                    setManualQuantity(Math.min(99, Math.max(1, nextValue)));
-                  }
+                  const nextValue = Number(e.target.value);
+                  if (Number.isSafeInteger(nextValue) && nextValue > 0) setManualQuantity(nextValue);
                 }}
                 className="h-7 w-12 rounded-lg border border-rift-600/40 bg-rift-800/80 text-center text-xs font-mono text-rift-100 outline-none focus:border-gold-400/50"
               />
               <button
                 type="button"
-                onClick={() => setManualQuantity((value) => Math.min(99, value + 1))}
+                onClick={() => setManualQuantity((value) => value + 1)}
                 className="h-7 w-7 rounded-lg border border-rift-600/40 bg-rift-800/80 text-rift-300 transition-colors hover:bg-rift-700"
               >
                 +
@@ -391,7 +401,9 @@ export default function ScanTab({
     <div className="flex-shrink-0 space-y-2 border-t border-rift-600/20 bg-rift-900/80 px-3 py-3 backdrop-blur-sm">
       {manualAddPanel}
       <div className="rounded-xl border border-rift-600/30 bg-rift-700/40 px-3 py-2 flex items-center justify-between gap-3">
-        <span className="text-[10px] uppercase tracking-wider text-rift-400">Total value</span>
+        <span className="text-[10px] uppercase tracking-wider text-rift-400">
+          Estimate{totalPending > 0 && ` · ${pricedCopies}/${totalPending} priced`}
+        </span>
         <span className="text-sm font-semibold text-emerald-300">{totalPendingValueLabel}</span>
       </div>
     </div>
@@ -473,15 +485,26 @@ export default function ScanTab({
   }, []);
 
   const handleConfirmCheckedPending = useCallback(() => {
-    for (const cardId of checkedPendingIds) {
-      onConfirmPending(cardId);
-    }
+    onConfirmAllPending([...checkedPendingIds]);
     setCheckedPendingIds(new Set());
-  }, [checkedPendingIds, onConfirmPending]);
+  }, [checkedPendingIds, onConfirmAllPending]);
+
+  const removePendingLabel = checkedPendingIds.size
+    ? `Remove selected pending rows (${checkedPendingIds.size} rows, ${pendingCards.reduce((sum, row) =>
+      sum + (checkedPendingIds.has(row.entryId) ? row.quantity : 0), 0)} copies)`
+    : `Clear all pending cards (${totalPending})`;
+  const handleClearPending = () => {
+    if (!window.confirm(`${removePendingLabel}?`)) return;
+    if (checkedPendingIds.size) onClearPending([...checkedPendingIds]);
+    else onClearPending();
+    setCheckedPendingIds(new Set());
+  };
 
   // Clean switch between modes
   const handleModeChange = useCallback((mode) => {
+    if (mode === scanMode) return;
     photoEpochRef.current++;
+    releasePhotoUrl();
     setIsProcessing(false);
     textVerifier?.reset();
     const wasActive = camera.isActive;
@@ -491,7 +514,7 @@ export default function ScanTab({
     if (mode === 'camera' && wasActive) {
       camera.startCamera();
     }
-  }, [camera, textVerifier, onCameraViewChange]);
+  }, [camera, textVerifier, onCameraViewChange, releasePhotoUrl, scanMode]);
 
   // Scroll to selected detection (delayed to allow card expansion first)
   useEffect(() => {
@@ -512,7 +535,9 @@ export default function ScanTab({
 
   const handleImageSelected = (file) => {
     const selection = ++photoEpochRef.current;
+    releasePhotoUrl();
     textVerifier?.reset();
+    setIsProcessing(true);
     setFileName(file.name);
     setDetections([]);
     setSelectedDetection(null);
@@ -520,12 +545,14 @@ export default function ScanTab({
     const img = new Image();
     img.onload = () => {
       if (selection !== photoEpochRef.current) return;
+      releasePhotoUrl();
       originalImageRef.current = img;
       const resized = resizeImage(img);
       if (resized === img) {
         setUploadedImage(img);
         runDetection(img);
       } else {
+        resized.onerror = img.onerror;
         resized.onload = () => {
           if (selection !== photoEpochRef.current) return;
           setUploadedImage(resized);
@@ -533,11 +560,20 @@ export default function ScanTab({
         };
       }
     };
-    img.src = URL.createObjectURL(file);
+    img.onerror = () => {
+      if (selection !== photoEpochRef.current) return;
+      releasePhotoUrl();
+      setIsProcessing(false);
+      originalImageRef.current = null;
+      showNotification('Could not open this image. Try another image file.', 'error');
+    };
+    photoUrlRef.current = URL.createObjectURL(file);
+    img.src = photoUrlRef.current;
   };
 
   const runDetection = async (imageElement) => {
     const epoch = ++photoEpochRef.current;
+    const isCurrent = () => epoch === photoEpochRef.current;
     setIsProcessing(true);
     setDetections([]);
     setCheckedIndices(new Set());
@@ -553,8 +589,8 @@ export default function ScanTab({
         setIsProcessing(false);
         return;
       }
-      const rawDetections = await detector.detect(canvas);
-      if (epoch !== photoEpochRef.current) return;
+      const rawDetections = await detector.detect(canvas, { isCurrent });
+      if (!isCurrent()) return;
       if (!rawDetections || rawDetections.length === 0) {
         showNotification('No cards detected in the image', 'info');
         setIsProcessing(false);
@@ -568,31 +604,35 @@ export default function ScanTab({
       const cropScale = origW / dispW;
 
       const matcher = getMatcher();
-      const results = [];
-      for (const det of rawDetections) {
+      const matched = [];
+      for (const [regionIndex, det] of rawDetections.entries()) {
         const recognition = await recognizeCard({ source: originalImage,
           detection: { box: { ...det.box, cx: det.box.cx * cropScale, cy: det.box.cy * cropScale,
             w: det.box.w * cropScale, h: det.box.h * cropScale } },
-          matcher, setFilter: scanSetFilter, photo: true, cropRefiner, candidates: Boolean(textVerifier) });
+          matcher, setFilter: scanSetFilter, photo: true, cropRefiner, candidates: Boolean(textVerifier), isCurrent });
+        if (!isCurrent()) return;
         const crop = recognition.crop;
-        if (epoch !== photoEpochRef.current) return;
         let matchResult = recognition.match;
         let textVerification = null;
         let recognitionResult = buildRecognitionResult(matchResult, recognition.quality, AUTOMATIC_ARTWORK_MINIMUM, { geometryConflict: recognition.geometryConflict });
         if (textVerifier && matchResult?.card) {
+          if (textIndexRef.current?.cards !== matcher.cards) textIndexRef.current = new CardTextIndex(matcher.cards);
           textVerification = await textVerifier.verifyPhoto(recognition.textCrop, { hint: matchResult.card,
             alternativeCrops: recognition.alternateTextCrops,
-            index: new CardTextIndex(matcher.cards), frameId: `photo-${epoch}-${results.length}` });
-          if (epoch !== photoEpochRef.current) return;
+            index: textIndexRef.current, frameId: `photo-${epoch}-${regionIndex}` });
+          if (!isCurrent()) return;
           const result = applyTextVerification(recognitionResult, matchResult, textVerification, { photo: true });
           recognitionResult = result;
           textVerification = result.textVerification;
           const confirmed = matchResult.candidates?.find((entry) => entry.card.id === result.cardData?.id);
-          if (result.confirmationMethod === 'text' && confirmed) {
+          if (confirmed && confirmed.card.id !== matchResult.card.id) {
             matchResult = { ...matchFromRanking([confirmed, ...matchResult.candidates.filter((entry) => entry.card.id !== confirmed.card.id)]), textVerification };
           } else matchResult = { ...matchResult, textVerification };
         }
-        results.push({
+        if (matcher.ready && !(matchResult && (recognitionResult.matched ||
+            matchResult.similarity >= AUTOMATIC_ARTWORK_MINIMUM || recognition.geometryConflict ||
+            textVerification?.status === 'conflict' || recognitionResult.ambiguousPrinting))) continue;
+        const row = {
           cx: det.box.cx, cy: det.box.cy, w: det.box.w, h: det.box.h,
           angle: det.box.angle, confidence: det.confidence, cropCanvas: crop, matchResult,
           geometryConflict: recognition.geometryConflict, cropMethod: recognition.cropMethod, textVerification, recognitionResult,
@@ -601,26 +641,30 @@ export default function ScanTab({
             confidence: det.confidence,
             similarity: matchResult.similarity,
           }, batchDefaults) : null,
-        });
+        };
+        // Append, never replace: the user may have reviewed earlier regions
+        // while this region was still in text verification.
+        matched.push(row);
+        setDetections(previous => [...previous, row]);
+        if (matched.length === 1) setSelectedDetection(0);
       }
 
-      const matched = matcher.ready
-        ? results.filter(r => r.matchResult && (r.recognitionResult.matched || r.matchResult.similarity >= AUTOMATIC_ARTWORK_MINIMUM || r.geometryConflict || r.textVerification?.status === 'conflict'))
-        : results;
-      setDetections(matched);
       if (matched.length > 0) {
-        showNotification(`${matched.length} card${matched.length !== 1 ? 's' : ''} detected`, 'success');
-        setSelectedDetection(0);
+        const ready = matched.filter(canUseDetection).length;
+        showNotification(`${ready} ready · ${matched.length - ready} to review`, 'info');
       }
     } catch (error) {
+      detection?.syncDetectorFailure?.();
+      if (!isCurrent()) return;
       console.error('[ScanTab] Detection error:', error);
       showNotification('Error during detection', 'error');
     }
-    if (epoch === photoEpochRef.current) setIsProcessing(false);
+    if (isCurrent()) setIsProcessing(false);
   };
 
   const handleReset = () => {
     photoEpochRef.current++; textVerifier?.reset(); setIsProcessing(false);
+    releasePhotoUrl();
     setUploadedImage(null);
     setFileName('');
     setDetections([]);
@@ -629,34 +673,28 @@ export default function ScanTab({
     originalImageRef.current = null;
   };
 
-  const handleAddToExport = useCallback((cardData) => {
-    onAddCardToExport(cardData);
-  }, [onAddCardToExport]);
+  const readyIndices = useMemo(() => detections
+    .map((det, index) => canUseDetection(det) ? index : -1)
+    .filter(index => index >= 0), [detections]);
+  const allChecked = readyIndices.length > 0 && readyIndices.every(index => checkedIndices.has(index));
 
   const toggleCheck = useCallback((idx) => {
+    if (!canUseDetection(detections[idx])) return;
     setCheckedIndices(prev => {
       const next = new Set(prev);
       if (next.has(idx)) next.delete(idx);
       else next.add(idx);
       return next;
     });
-  }, []);
+  }, [detections]);
 
   const toggleSelectAll = useCallback(() => {
-    const matchedIndices = detections
-      .map((det, i) => (det.matchResult && det.matchResult.similarity > 0.55) ? i : -1)
-      .filter(i => i >= 0);
-    if (checkedIndices.size === matchedIndices.length) {
-      setCheckedIndices(new Set());
-    } else {
-      setCheckedIndices(new Set(matchedIndices));
-    }
-  }, [detections, checkedIndices]);
+    setCheckedIndices(new Set(allChecked ? [] : readyIndices));
+  }, [allChecked, readyIndices]);
 
   const addCheckedToExport = useCallback(() => {
     const entries = getSelectedDetectionEntries(detections, checkedIndices);
-    if (entries.length > 0) onAddCardsToExport(entries);
-    setCheckedIndices(new Set());
+    if (entries.length > 0 && onAddCardsToExport(entries) !== false) setCheckedIndices(new Set());
   }, [checkedIndices, detections, onAddCardsToExport]);
 
   const exportCheckedCSV = useCallback(() => {
@@ -664,26 +702,26 @@ export default function ScanTab({
     if (exportCards.length === 0) { showNotification('Select at least one card', 'error'); return; }
     const { valid, errors } = validateForExport(exportCards, exportFormat);
     if (!valid) { showNotification('Error: ' + errors[0], 'error'); return; }
+    const warning = getExportWarning(exportCards, exportFormat);
+    if (warning && !window.confirm(warning)) return;
     downloadCSV(exportCards, null, exportFormat);
     showNotification('CSV exported — ' + exportCards.length + ' card rows', 'success');
   }, [checkedIndices, detections, showNotification, exportFormat]);
 
   const handleDetectionEntryChange = useCallback((index, patch) => {
     setDetections((prev) => prev.map((det, i) => i === index
-      ? { ...det, entry: createCardEntry({ ...det.entry, ...patch }) }
+      ? { ...det, entry: createCardEntry({ ...det.entry, ...patch }),
+          reviewedCardId: patch.cardData?.id ?? det.reviewedCardId }
       : det));
   }, []);
 
   // --- Shared JSX ---
 
-  const matchedCount = detections.filter(d => d.matchResult && d.matchResult.similarity > 0.55).length;
-  const allChecked = matchedCount > 0 && checkedIndices.size === matchedCount;
-
-  const bulkActionsBar = matchedCount > 0 && (
+  const bulkActionsBar = readyIndices.length > 0 && (
     <div className="flex items-center gap-2">
       <button onClick={toggleSelectAll} className="btn-ghost text-xs py-1.5 px-2.5 rounded-xl">
         {allChecked ? <CheckSquare className="w-3.5 h-3.5 text-gold-400" /> : <Square className="w-3.5 h-3.5" />}
-        {allChecked ? 'Deselect' : 'Select all'}
+        {allChecked ? 'Deselect' : readyIndices.length === detections.length ? 'Select all' : `Select ready (${readyIndices.length})`}
       </button>
       <div className="flex-1" />
       {checkedIndices.size > 0 && (
@@ -710,7 +748,10 @@ export default function ScanTab({
             <CardDetailPanel
               detection={det}
               index={idx}
-              onAddToScanner={handleAddToExport}
+              onAddToScanner={(entry) => {
+                if (canUseDetection(det) && entry.cardData.id === det.entry.cardData.id) onAddCardToExport(entry);
+              }}
+              onConfirmDetection={() => handleDetectionEntryChange(idx, { cardData: det.entry.cardData })}
               isChecked={checkedIndices.has(idx)}
               onToggleCheck={() => toggleCheck(idx)}
               entry={det.entry}
@@ -761,7 +802,13 @@ export default function ScanTab({
   const allSetsSelected = selectedSetCodes.length === 0;
 
   const toggleScanSet = (setCode) => {
-    if (!onUpdateScanSetFilter) return;
+    if (!onUpdateScanSetFilter || (setCode === 'all' && allSetsSelected)) return;
+    // Keep an in-progress photo and its edits tied to one set selection.
+    if (isProcessing || (uploadedImage && detections.length)) {
+      showNotification('Finish your photo in Upload and choose New before changing sets.', 'info');
+      return;
+    }
+    if (uploadedImage) handleReset();
 
     if (setCode === 'all') {
       onUpdateScanSetFilter([]);
@@ -787,7 +834,7 @@ export default function ScanTab({
         </div>
         <button
           type="button"
-          onClick={() => onUpdateScanSetFilter?.([])}
+          onClick={() => toggleScanSet('all')}
           className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors ${
             allSetsSelected
               ? 'border-gold-400/40 bg-gold-400/15 text-gold-300'
@@ -925,7 +972,9 @@ export default function ScanTab({
                 )}
                 <button
                   type="button"
-                  onClick={(e) => { e.stopPropagation(); onClearPending(); }}
+                  onClick={(e) => { e.stopPropagation(); handleClearPending(); }}
+                  aria-label={removePendingLabel}
+                  title={removePendingLabel}
                   className="btn-ghost text-xs py-2 px-3 rounded-lg text-red-400 hover:text-red-300 hover:bg-red-400/10"
                 >
                   <Trash2 className="w-4 h-4" />
@@ -973,7 +1022,7 @@ export default function ScanTab({
                               {getPendingCardPriceLabel(card) || 'No price'}
                             </span>
                             <span className="text-[10px] text-gold-300/90">
-                              {card.confidence ? `${Math.round(card.confidence * 100)}%` : 'scan'}
+                              {card.manualAdded ? 'Manual' : Number.isFinite(card.similarity) ? `${Math.round(card.similarity * 100)}%` : '—'}
                             </span>
                           </div>
                         </div>
@@ -1071,12 +1120,12 @@ export default function ScanTab({
                     Add ({checkedPendingIds.size})
                   </button>
                 ) : (
-                  <button onClick={onConfirmAllPending} className="btn-primary text-xs py-2 px-4 rounded-lg">
+                  <button onClick={() => onConfirmAllPending()} className="btn-primary text-xs py-2 px-4 rounded-lg">
                     <ChevronsRight className="w-4 h-4" />
                     Add all
                   </button>
                 )}
-                <button onClick={onClearPending} className="btn-ghost text-xs py-2 px-3 rounded-lg text-red-400 hover:text-red-300 hover:bg-red-400/10">
+                <button onClick={handleClearPending} aria-label={removePendingLabel} title={removePendingLabel} className="btn-ghost text-xs py-2 px-3 rounded-lg text-red-400 hover:text-red-300 hover:bg-red-400/10">
                   <Trash2 className="w-4 h-4" />
                 </button>
               </>
@@ -1128,7 +1177,7 @@ export default function ScanTab({
                               {getPendingCardPriceLabel(card) || 'No price'}
                             </span>
                             <span className="text-[10px] text-gold-300/90">
-                              {card.confidence ? `${Math.round(card.confidence * 100)}%` : 'scan'}
+                              {card.manualAdded ? 'Manual' : Number.isFinite(card.similarity) ? `${Math.round(card.similarity * 100)}%` : '—'}
                             </span>
                           </div>
                         </div>

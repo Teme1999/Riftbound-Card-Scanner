@@ -4,6 +4,8 @@ import process from 'node:process';
 
 const root = process.cwd();
 const requiredFiles = [
+  'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs',
+  'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm',
   'public/card-hashes.json',
   'public/models/yolo11n-obb-riftbound.onnx',
   'public/models/yolo11n-obb-riftbound-q8.onnx',
