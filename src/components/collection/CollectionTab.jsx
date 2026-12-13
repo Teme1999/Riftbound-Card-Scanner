@@ -25,6 +25,7 @@ export default function CollectionTab({
 }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState('original');
+  const indexById = useMemo(() => new Map(scannedCards.map((card, index) => [card.entryId, index])), [scannedCards]);
 
   // Filter cards based on search query
   const filteredCards = useMemo(() => {
@@ -33,8 +34,8 @@ export default function CollectionTab({
     const query = searchQuery.toLowerCase().trim();
     return scannedCards.filter(card => {
       const name = card.cardData.name.toLowerCase();
-      const collectorNumber = card.cardData.collectorNumber.toLowerCase();
-      return name.includes(query) || collectorNumber.includes(query);
+      return name.includes(query) || [card.cardData.collectorNumber, card.cardData.id, card.cardData.code]
+        .some(value => String(value || '').toLowerCase().includes(query));
     });
   }, [scannedCards, searchQuery]);
 
@@ -82,6 +83,7 @@ export default function CollectionTab({
 
   const totalCards = scannedCards.reduce((sum, c) => sum + c.quantity, 0);
   const filteredTotalCards = filteredCards.reduce((sum, c) => sum + c.quantity, 0);
+  const isFiltering = searchQuery.trim().length > 0;
 
   return (
     <div className="flex-1 overflow-y-auto pb-20">
@@ -99,12 +101,14 @@ export default function CollectionTab({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search by name or number..."
+            aria-label="Search collection by name, ID or number"
+            placeholder="Search by name, ID or number..."
             className="w-full h-10 pl-9 pr-9 bg-rift-800/50 border border-rift-600/30 rounded-xl text-sm text-rift-100 placeholder-rift-500 focus:outline-none focus:border-gold-500/60 transition-colors"
           />
           {searchQuery && (
             <button
               onClick={() => setSearchQuery('')}
+              aria-label="Clear search"
               className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-rift-500 hover:text-rift-300 hover:bg-rift-700 transition-colors"
             >
               <X className="w-3.5 h-3.5" />
@@ -142,28 +146,39 @@ export default function CollectionTab({
         </div>
 
         {/* Action bar */}
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-semibold text-rift-100 mr-auto">
-            {searchQuery ? (
+            {isFiltering ? (
               filteredTotalCards > 0
-                ? `${filteredTotalCards} card${filteredTotalCards !== 1 ? 's' : ''} (${filteredCards.length} unique)`
+                ? `${filteredTotalCards} card${filteredTotalCards !== 1 ? 's' : ''} (${filteredCards.length} row${filteredCards.length !== 1 ? 's' : ''})`
                 : 'No matches found'
             ) : (
               totalCards > 0
-                ? `${totalCards} card${totalCards !== 1 ? 's' : ''} (${scannedCards.length} unique)`
+                ? `${totalCards} card${totalCards !== 1 ? 's' : ''} (${scannedCards.length} row${scannedCards.length !== 1 ? 's' : ''})`
                 : 'No cards yet'
             )}
           </span>
+          {isFiltering && (
+            <button
+              onClick={() => onExport(filteredCards)}
+              disabled={filteredCards.length === 0}
+              className="btn-secondary text-xs py-2 px-3 rounded-xl disabled:opacity-40"
+            >
+              CSV · results ({filteredTotalCards})
+            </button>
+          )}
           <button
-            onClick={onExport}
+            onClick={() => onExport()}
             disabled={scannedCards.length === 0}
             className="btn-primary text-xs py-2 px-4 rounded-xl"
           >
             <Download className="w-4 h-4" />
-            CSV
+            CSV · all ({totalCards})
           </button>
           <button
             onClick={onClearAll}
+            title="Clear entire collection"
+            aria-label="Clear entire collection"
             disabled={scannedCards.length === 0}
             className="btn-ghost text-xs py-2 px-3 text-red-400 hover:text-red-300 hover:bg-red-400/10 rounded-xl disabled:opacity-30"
           >
@@ -192,7 +207,7 @@ export default function CollectionTab({
           <>
             <div className="space-y-2">
               {sortedCards.map((card) => {
-                const originalIndex = scannedCards.findIndex(c => c.entryId === card.entryId);
+                const originalIndex = indexById.get(card.entryId);
                 return (
                   <ScannerCardRow
                     key={card.entryId}

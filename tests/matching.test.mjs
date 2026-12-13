@@ -5,6 +5,8 @@ import { describeFeatures, compareFeatures } from '../src/lib/cardSimilarity.js'
 import { areaColorGrid } from '../src/lib/cardFeatures.js';
 import { describeLocalArtwork, compareLocalArtwork, compareAlignedArtwork, hasLocalArtworkSupport } from '../src/lib/localArtwork.js';
 import { isReliableScanResult } from '../src/lib/scanQuality.js';
+import { AUTOMATIC_ARTWORK_MINIMUM } from '../src/lib/scanAcceptance.js';
+import { applyTextVerification, buildRecognitionResult } from '../src/lib/cardRecognition.js';
 import { createRuntime, nodes, button } from './helpers/runtime.mjs';
 
 const pattern = new Float32Array([0.4, 0.5, 0.6, 0.6, 0.7, 0.8, 0.45, 0.55, 0.65, 0.65, 0.75, 0.85]);
@@ -88,6 +90,28 @@ function matcherFixture() {
   return matcher;
 }
 
+test('one crop reduction supports filtered and full printing checks without surviving a database change', () => {
+  const matcher = matcherFixture();
+  let samples = 0;
+  matcher._computeColorGrid = (canvas, options) => {
+    assert.equal(options.areaSampling, true);
+    samples++;
+    return canvas.features;
+  };
+  const rank = matcher.createCropRanker({ features: pattern });
+  assert.equal(rank({ setFilter: ['RAD'] })[0].card.id, 'correct');
+  const options = { requiredIds: ['similar-colors'] };
+  const hidden = rank(options);
+  assert.deepEqual(hidden, matcher.rankFeatures(pattern, options));
+  assert.equal(hidden[0].card.id, 'similar-colors');
+  assert.ok(hidden[0].secondBestSim > hidden[0].similarity);
+  assert.equal(samples, 1);
+  assert.equal(matcher.createCropRanker({ features: rearranged })({})[0].card.id, 'similar-colors');
+  assert.equal(samples, 2);
+  matcher._applyDatabase({ gridSize: 2, cards: [{ id: 'replacement', set: 'RAD', f: pattern }] });
+  assert.equal(rank({}).length, 0);
+});
+
 test('camera top-two and photo ranking use one score, with set filtering', () => {
   const matcher = matcherFixture();
   const result = matcher.identify({});
@@ -108,6 +132,61 @@ test('identical artwork variants stay ambiguous under the new score', () => {
   assert.equal(result.similarity - result.secondBestSim, 0);
   assert.equal(isReliableScanResult({ cardData: result.card, matched: true, quality: { acceptable: true },
     similarity: result.similarity, similarityGap: result.similarity - result.secondBestSim }, 0.9), false);
+});
+
+test('a set filter cannot hide a rival during camera fallback or photo review', async () => {
+  const data = Uint8ClampedArray.from({ length: 64 * 88 * 4 }, (_, i) => i % 9 ? 50 : 210);
+  const context = { drawImage() {}, translate() {}, rotate() {}, getImageData: () => ({ data, width: 64, height: 88 }) };
+  const runtime = createRuntime({ globals: { document: { createElement: () => ({ getContext: () => context }) } } });
+  const { recognizeCard } = runtime.load('src/lib/cardRecognition.js');
+  const matcher = matcherFixture();
+  const card = { id: 'rad', name: 'Sprite', set: 'RAD', f: pattern };
+  const unrelated = { id: 'other', name: 'Unrelated', set: 'RAD', f: rearranged };
+  const source = { width: 300, height: 420, frameId: 1 };
+  const options = { source, detection: { cropCanvas: source }, matcher, setFilter: ['RAD'], candidates: true };
+  for (const rival of [
+    { id: 'unl', name: 'Sprite', set: 'UNL', f: rearranged },
+    { id: 'unl', name: 'Another printing', set: 'UNL', f: pattern },
+  ]) {
+    matcher._applyDatabase({ gridSize: 2, cards: [card, unrelated, rival] });
+    for (const photo of [false, true]) {
+      const { match, quality } = await recognizeCard({ ...options, photo,
+        visualVerifier: { verify: async () => ({ proof: { status: 'unavailable', reason: 'visual-worker-timeout' } }) } });
+      assert.equal(match.card.id, card.id);
+      assert.ok(match.similarity > .99 && match.similarity - match.secondBestSim > .05);
+      const base = buildRecognitionResult(match, quality, AUTOMATIC_ARTWORK_MINIMUM);
+      assert.equal(base.matched, false);
+      assert.equal(base.reason, 'ambiguous');
+      assert.equal(applyTextVerification(base, match, { status: 'unreadable' }, { photo }).matched, false);
+      const proof = { status: 'confirmed', cardId: card.id, sourceFrameIds: photo ? [1] : [1, 2],
+        codeConfidence: 99, nameConfidence: 99 };
+      assert.equal(applyTextVerification(base, match, proof, { photo }).matched, true);
+      assert.equal(applyTextVerification(base, match, { ...proof, cardId: rival.id }, { photo }).matched, false);
+    }
+  }
+  matcher._applyDatabase({ gridSize: 2, cards: [card, unrelated] });
+  const { match, quality } = await recognizeCard(options);
+  assert.equal(buildRecognitionResult(match, quality).matched, true, 'database replacement invalidates rival cache');
+  const unresolved = buildRecognitionResult(match, quality, .9, {
+    visualVerification: { status: 'unconfirmed', reason: 'printing-needs-text' },
+  });
+  assert.equal(applyTextVerification(unresolved, match, { status: 'unreadable' }).matched, false);
+});
+
+test('the historical shadow mismatch cannot qualify for production artwork fallback', () => {
+  // Observed in the browser fixture for RAD-170 with a shadow on the left.
+  // A generous runner gap isolates the minimum-score gate from ambiguity.
+  const match = { card: { id: 'sfd-090-221' }, similarity: .7970508273558183, secondBestSim: .60 };
+  const quality = { acceptable: true };
+  const candidate = buildRecognitionResult(match, quality, .68);
+  assert.equal(isReliableScanResult(candidate, .68), true);
+  assert.equal(isReliableScanResult(candidate, AUTOMATIC_ARTWORK_MINIMUM), false);
+  const actual = buildRecognitionResult(match, quality, AUTOMATIC_ARTWORK_MINIMUM);
+  for (const proof of [{ status: 'unreadable' }, { status: 'pending', artworkFallbackAllowed: true }]) {
+    const result = applyTextVerification(actual, match, proof);
+    assert.equal(result.reason, 'low-similarity');
+    assert.equal(result.matched, false);
+  }
 });
 
 test('debug view names an ambiguous candidate without calling it accepted', () => {

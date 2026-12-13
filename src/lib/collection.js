@@ -44,15 +44,23 @@ export function getCardVariantKey(entry) {
 
 export function mergeCardEntries(existing, incoming) {
   const updated = [...existing];
+  const indexByVariant = new Map();
+  const usedIds = new Set();
+  updated.forEach((entry, index) => {
+    const key = getCardVariantKey(entry);
+    // Older saves can have several rows for one variant. Keep the first match.
+    if (!indexByVariant.has(key)) indexByVariant.set(key, index);
+    usedIds.add(entry.entryId);
+  });
   for (const payload of incoming) {
     const entry = createCardEntry(payload);
     const key = getCardVariantKey(entry);
-    const index = updated.findIndex((candidate) => getCardVariantKey(candidate) === key);
-    if (index < 0) {
+    const index = indexByVariant.get(key);
+    if (index === undefined) {
       // A split or corrected pending row may share an id with a collection row.
-      if (updated.some((candidate) => candidate.entryId === entry.entryId)) {
-        entry.entryId = createEntryId();
-      }
+      while (usedIds.has(entry.entryId)) entry.entryId = createEntryId();
+      usedIds.add(entry.entryId);
+      indexByVariant.set(key, updated.length);
       updated.push(entry);
     } else {
       updated[index] = { ...updated[index], quantity: updated[index].quantity + entry.quantity };

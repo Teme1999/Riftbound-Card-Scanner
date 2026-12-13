@@ -20,6 +20,6 @@ Release packaging requires signed installer artifacts matching the current appli
 
 ## Pre-release checks
 
-Run `npm run check` and the Python card-pipeline tests documented in the README. The public tests use synthetic inputs and generated images; private camera material and local replay tools are excluded from Git and are not required by CI.
+Run `npm run check` and the [Python card-pipeline tests](../CONTRIBUTING.md#card-data-and-detector-training). The public tests use synthetic inputs and generated images. Private camera material and local replay tools are excluded from Git and are not required by CI.
 
 Before publishing, also check physical-camera recognition in different lighting and angles, installed-app startup without network access, and an upgrade with an existing collection. Automated checks and synthetic images do not establish camera accuracy or locking speed.

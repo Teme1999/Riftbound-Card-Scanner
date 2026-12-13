@@ -27,6 +27,7 @@ public/cards/
 public/card-hashes.json
 public/models/
 release-assets/*.msi
+/release-assets/20*.*/
 *.msi
 *.msi.sig
 *.msi.zip
@@ -48,6 +49,7 @@ riftbound-scanner-updater.key.password.txt
 !.env.example
 
 # Private scanner captures and local diagnostic output
+/output/imagegen/
 /tests/local/
 debug-scans/
 debug-recordings/

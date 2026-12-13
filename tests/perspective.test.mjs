@@ -76,6 +76,41 @@ test('homography maps all four corners and produces the bounded card aspect rati
   assert.equal(validCardQuad(tilted.map((p) => ({ x: p.x - 100, y: p.y })), bounds, 260 * 380), false);
 });
 
+// Original per-pixel sampler serves as a byte-exact reference for the optimized warp.
+function referenceWarp(image, quad, maxWidth = 720) {
+  const matrix = cardHomography(quad); if (!matrix) return null;
+  const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const width = Math.max(2, Math.min(maxWidth, Math.round((distance(quad[0], quad[1]) + distance(quad[3], quad[2])) / 2)));
+  const height = Math.round(width * 88 / 63), data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const p = projectCardPoint(matrix, x / (width - 1), y / (height - 1));
+    if (!Number.isFinite(p.x + p.y) || p.x < 0 || p.y < 0 || p.x > image.width - 1 || p.y > image.height - 1) return null;
+    const ix = Math.floor(p.x), iy = Math.floor(p.y), dx = p.x - ix, dy = p.y - iy;
+    const at = (py, px) => (Math.min(image.height - 1, py) * image.width + Math.min(image.width - 1, px)) * 4;
+    const a = at(iy, ix), b = at(iy, ix + 1), c = at(iy + 1, ix), d = at(iy + 1, ix + 1), dest = (y * width + x) * 4;
+    for (let ch = 0; ch < 3; ch++) data[dest + ch] = (image.data[a + ch] * (1 - dx) + image.data[b + ch] * dx) * (1 - dy) +
+      (image.data[c + ch] * (1 - dx) + image.data[d + ch] * dx) * dy;
+    data[dest + 3] = 255;
+  }
+  return { data, width, height };
+}
+
+test('warp matches the original RGBA bytes for perspective, fractional corners and clamped edges', () => {
+  const image = { ...bounds, data: new Uint8ClampedArray(bounds.width * bounds.height * 4) };
+  for (let i = 0; i < image.data.length; i++) image.data[i] = (i * 73 + (i >> 7) * 31) & 255;
+  const edges = [{ x: 0, y: 0 }, { x: 339, y: 0 }, { x: 339, y: 469 }, { x: 0, y: 469 }];
+  const fractional = tilted.map(({ x, y }) => ({ x: x + .5, y: y + .25 }));
+  for (const [quad, limit] of [[tilted], [fractional, 131], [edges, 63], [edges, 1]]) {
+    const expected = referenceWarp(image, quad, limit);
+    assert.ok(expected);
+    assert.deepEqual(warpCard(image, quad, limit), expected);
+  }
+  for (const quad of [[...edges.slice(0, 3), { x: -0.001, y: 469 }], Array(4).fill(edges[0])]) {
+    assert.equal(referenceWarp(image, quad), null);
+    assert.equal(warpCard(image, quad), null);
+  }
+});
+
 test('recognition features start enabled and only explicit diagnostic false values disable them', () => {
   assert.deepEqual(normalizeScannerExperiments(null), { perspective: true, textVerification: true });
   assert.deepEqual(normalizeScannerExperiments({ perspective: 'true', textVerification: 1 }), { perspective: true, textVerification: true });

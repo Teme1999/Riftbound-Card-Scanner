@@ -4,7 +4,7 @@ import { setImmediate as tick } from 'node:timers/promises';
 import { CardTextIndex, parsePrintedCode } from '../src/lib/cardTextIdentity.js';
 import { CardTextVerification } from '../src/lib/cardTextVerification.js';
 import { applyTextVerification, buildRecognitionResult, matchFromRanking } from '../src/lib/cardRecognition.js';
-import { isReliableScanResult } from '../src/lib/scanQuality.js';
+import { BestFrameBuffer, isReliableScanResult } from '../src/lib/scanQuality.js';
 import { textRegions, footerTextRows, CardTextReader } from '../src/lib/cardTextReader.js';
 import { prepareTextPixels, isolateTextPixels, normalizeTextLighting, textNeighborhoodExtrema } from '../src/lib/cardTextImage.js';
 import { createRuntime, componentProps, nodes } from './helpers/runtime.mjs';
@@ -227,6 +227,92 @@ test('the camera motion epoch controls continuity even when slower processed fra
   }finally{f.verifier.dispose();}
 });
 
+test('slow processing can keep fresh camera evidence but never merge two streams with matching epoch numbers', async () => {
+  const f = fixture();
+  const frame = { scanMotionEpoch: 1, scanMotionContext: { epoch: 1 } };
+  try {
+    const first = f.observe(1, { now: 0, frame });
+    await tick();
+    const late = f.observe(2, { now: 1610, frame, observation: { capturedAt: 550, observedAt: 610 } });
+    assert.equal(late.trackId, first.trackId);
+    await tick();
+    const result = f.observe(3, { now: 1750, frame });
+    assert.deepEqual(result.sourceFrameIds, [1, 2]);
+    const other = { ...frame, scanMotionContext: { epoch: 1 } };
+    assert.equal(f.verifier.getGeometryHint({ frame: other, context: 'camera-1', capturedAt: 1850 }), null);
+    const changed = f.observe(4, { now: 1850, frame: other });
+    assert.notEqual(changed.trackId, first.trackId);
+    assert.equal(changed.status, 'pending');
+  } finally { f.verifier.dispose(); }
+});
+
+test('late processing cannot join stale frames or retain a session without camera continuity', async () => {
+  for (const [frame, time, capturedAt] of [
+    [{}, 1700, 100],
+    [{ scanMotionEpoch: 1, scanMotionContext: { epoch: 1 } }, 1700, 1600],
+    [{ scanMotionEpoch: 1, scanMotionContext: { epoch: 1 } }, 2400, 200],
+  ]) {
+    const f = fixture();
+    try {
+      const first = f.observe(1, { now: 0, frame });
+      await tick();
+      const next = f.observe(2, { now: time, frame, observation: { capturedAt } });
+      assert.notEqual(next.trackId, first.trackId);
+      assert.equal(next.status, 'pending');
+    } finally { f.verifier.dispose(); }
+  }
+});
+
+test('motion interrupts an active OCR read after buffer eviction and drops its queued successor', async () => {
+  const buffer = new BestFrameBuffer();
+  const capture = capturedAt => {
+    const frame = { canvas: {}, quality, capturedAt, layoutKey: 'same' };
+    buffer.add(frame);
+    return frame.canvas;
+  };
+  const jobs = [];
+  const f = fixture({ read: (crop, { signal }) => new Promise(resolve => jobs.push({ crop, signal, resolve })) });
+  try {
+    const first = capture(0);
+    f.observe(1, { now: 0, frame: first, crop: 'old' });
+    await tick();
+    f.observe(2, { now: 100, frame: capture(100), crop: 'queued' });
+    capture(400);
+    capture(500);
+    assert.equal(jobs[0].signal.aborted, false, 'ordinary eviction is not motion');
+    buffer.clear();
+    assert.equal(jobs[0].signal.aborted, true);
+    assert.equal(f.verifier.session, null);
+    f.observe(3, { now: 600, frame: capture(600), crop: 'fresh' });
+    jobs[0].resolve(reading());
+    await tick();
+    assert.deepEqual(jobs.map(job => job.crop), ['old', 'fresh']);
+    assert.equal(f.verifier.session.reads.length, 0);
+    assert.equal(jobs[1].signal.aborted, false);
+  } finally { f.verifier.dispose(); jobs.forEach(job => job.resolve(reading())); await tick(); }
+});
+
+test('cancellation before dispatch and during a queue wait cannot launch stale OCR work', async () => {
+  const jobs = [];
+  const f = fixture({ read: crop => new Promise(resolve => jobs.push({ crop, resolve })) });
+  try {
+    f.observe(1, { crop: 'cancelled before dispatch' });
+    f.verifier.reset();
+    await tick();
+    assert.equal(jobs.length, 0);
+    f.observe(2, { crop: 'active' });
+    await tick();
+    const frame = {};
+    f.observe(3, { crop: 'cancelled while queued', frame });
+    frame.scanCancelled = true;
+    jobs[0].resolve(reading());
+    await tick();
+    assert.deepEqual(jobs.map(job => job.crop), ['active']);
+    assert.equal(f.verifier.active, null);
+    assert.equal(f.verifier.session.queued, null);
+  } finally { f.verifier.dispose(); jobs.forEach(job => job.resolve(reading())); await tick(); }
+});
+
 test('a camera motion epoch change discards an old OCR job even after its source left the short frame buffer',async()=>{
   const jobs=[],f=fixture({read:()=>new Promise(resolve=>jobs.push(resolve))}),context={epoch:1};
   try{
@@ -363,6 +449,55 @@ test('a provisional visual disagreement is reevaluated when the visual candidate
   }finally{f.verifier.dispose();}
 });
 
+test('one complete read for the runner-up prevents an automatic artwork lock after the deadline', async () => {
+  let now = 0, calls = 0, run, current;
+  const accepted = [];
+  const runtime = createRuntime({ globals: {
+    Date: class extends Date { static now() { return now; } },
+    setInterval: fn => { run = fn; return 1; },
+  } });
+  const hook = runtime.mount(runtime.load('src/hooks/useAutoScan.js').useAutoScan, [true]);
+  hook.render({ cameraIsActive: true, isProcessing: false, captureFrame: () => ({}), detectSingleFrame: async () => current,
+    onCardDetected: result => { accepted.push(result); return true; } });
+  const cleanup = hook.runEffects();
+  const match = matchFromRanking([{ card: cards[0], similarity: .99 }, { card: cards[1], similarity: .89 }]);
+  const singleton = { ...reading('Ahri', 'RAD SP1/005', 99), sourceFrameIds: [1] };
+  assert.equal(applyTextVerification(buildRecognitionResult(match, quality), match, singleton).matched, false);
+  const f = fixture({ read: async () => ++calls === 1 ? reading('Ahri', 'RAD SP1/005', 99) : index.resolve({}) });
+  try {
+    for (let frameId = 1; frameId <= 5; frameId++) {
+      now = (frameId - 1) * 500;
+      const base = buildRecognitionResult(match, quality, .9, { frameId, capturedAt: now, confidence: .99 });
+      const proof = f.observe(frameId, { now, candidates: match.candidates });
+      current = { ...applyTextVerification(base, match, proof), recognitionEpoch: proof.trackId };
+      await run();
+      await tick();
+    }
+    assert.equal(current.textVerification.confirmedReads, 1);
+    assert.equal(current.reason, 'text-conflict');
+    assert.equal(accepted.length, 0);
+    const changed = f.observe(6, { now: 2100, context: 'new-camera' });
+    assert.equal(changed.status, 'pending');
+    assert.notEqual(changed.trackId, current.recognitionEpoch);
+  } finally { f.verifier.dispose(); cleanup.forEach(fn => fn?.()); }
+});
+
+test('a provisional runner-up veto still allows a second independent read to prove that printing', async () => {
+  const f = fixture({ read: async () => reading('Ahri', 'RAD SP1/005') });
+  try {
+    f.observe(1); await tick();
+    const provisional = f.observe(2); await tick();
+    assert.equal(provisional.status, 'conflict');
+    const proof = f.observe(3);
+    assert.equal(proof.status, 'confirmed');
+    assert.deepEqual(proof.sourceFrameIds, [1, 2]);
+    const match = matchFromRanking(ranked);
+    const result = applyTextVerification(buildRecognitionResult(match, quality), match, proof);
+    assert.equal(result.cardData.id, 'ahri');
+    assert.equal(result.matched, true);
+  } finally { f.verifier.dispose(); }
+});
+
 test('a local-detail identity change invalidates OCR even when candidate lists overlap', async () => {
   const jobs=[];const f=fixture({read:()=>new Promise(resolve=>jobs.push(resolve))});
   try {
@@ -488,10 +623,11 @@ test('a reused OCR recipe reads both fields again and cannot reuse the previous 
   const context={drawImage(){},fillRect(){},putImageData(){},
     getImageData:(_x,_y,width,height)=>({width,height,data:new Uint8ClampedArray(width*height*4).fill(255)}),
     createImageData:(width,height)=>({width,height,data:new Uint8ClampedArray(width*height*4)})};
-  const runtime=createRuntime({globals:{document:{createElement:()=>({getContext:()=>context})}}});
+  const runtime=createRuntime({globals:{document:{createElement:()=>({getContext:()=>context,toBlob:done=>done({arrayBuffer:async()=>new ArrayBuffer(4)})})}}});
   const Reader=runtime.load('src/lib/cardTextReader.js').CardTextReader;
   const worker={setParameters:async settings=>{footer=Boolean(settings.tessedit_char_whitelist);},
-    recognize:async()=>{
+    recognize:async bytes=>{
+      assert.ok(bytes instanceof ArrayBuffer);
       calls++;const text=footer?code:name,bbox={x0:0,x1:220,y0:0,y1:50};
       return{data:{blocks:[{paragraphs:[{lines:[{text,confidence:96,bbox,words:[{text,confidence:96,bbox}]}]}]}]}};
     },terminate(){}};
@@ -514,7 +650,7 @@ test('a native padded camera crop starts with localized text instead of spending
   let footer=false,calls=0;
   const context={drawImage(){},fillRect(){},putImageData(){},getImageData:(_x,_y,width,height)=>({width,height,data:new Uint8ClampedArray(width*height*4).fill(255)}),
     createImageData:(width,height)=>({width,height,data:new Uint8ClampedArray(width*height*4)})};
-  const Reader=createRuntime({globals:{document:{createElement:()=>({getContext:()=>context})}}}).load('src/lib/cardTextReader.js').CardTextReader;
+  const Reader=createRuntime({globals:{document:{createElement:()=>({getContext:()=>context,toBlob:done=>done({arrayBuffer:async()=>new ArrayBuffer(4)})})}}}).load('src/lib/cardTextReader.js').CardTextReader;
   const worker={setParameters:async settings=>{footer=Boolean(settings.tessedit_char_whitelist);},recognize:async()=>{
     calls++;const text=footer?'RAD 099/167':'Suave Negotiator',bbox={x0:0,x1:220,y0:0,y1:50};
     return{data:{blocks:[{paragraphs:[{lines:[{text,confidence:96,bbox,words:[{text,confidence:96,bbox}]}]}]}]}};},terminate(){}};
@@ -641,6 +777,45 @@ test('auto-scan reuses fresh pending visual frames without inflating the real ca
   }
 });
 
+test('a late OCR fallback cannot commit a frozen camera image or seed the next vote', async () => {
+  let now, run, current;
+  const accepted = [];
+  const runtime = createRuntime({ globals: {
+    Date: class extends Date { static now() { return now; } },
+    setInterval: fn => { run = fn; return 1; },
+  } });
+  const verifier = new CardTextVerification({ read: async () => index.resolve({}) }, { now: () => now });
+  const hook = runtime.mount(runtime.load('src/hooks/useAutoScan.js').useAutoScan, [true]);
+  hook.render({ cameraIsActive: true, isProcessing: false, captureFrame: () => ({}), detectSingleFrame: async () => current,
+    resetRecognition: () => verifier.reset(), onCardDetected: result => { accepted.push(result); return true; } });
+  const cleanup = hook.runEffects();
+  const match = matchFromRanking([{ card: cards[0], similarity: .98 }, { card: cards[1], similarity: .85 }]);
+  const frame = { scanMotionEpoch: 1, scanMotionContext: { epoch: 1 } };
+  const step = async (frameId, capturedAt, finishedAt) => {
+    now = finishedAt;
+    const base = buildRecognitionResult(match, quality, .9, { frameId, capturedAt, confidence: .95 });
+    const proof = verifier.observe(base, {}, { frame, context: 'camera', index, candidates: match.candidates });
+    current = { ...applyTextVerification(base, match, proof), recognitionEpoch: proof.trackId };
+    await run();
+    await tick();
+  };
+  try {
+    await step(1, 100, 180);
+    await step(2, 200, 290);
+    await step(3, 480, 2280);
+    assert.equal(current.matched, true, 'the artwork fallback would otherwise pass');
+    assert.equal(accepted.length, 0);
+    const staleTrack = current.recognitionEpoch;
+    await step(4, 2300, 2350);
+    assert.notEqual(current.recognitionEpoch, staleTrack);
+    assert.equal(accepted.length, 0);
+    await step(5, 3350, 3400);
+    await step(6, 4300, 4370);
+    assert.equal(accepted.length, 1);
+    assert.deepEqual(Array.from(accepted[0].autoScanConsensus.sourceFrameIds), [4, 5, 6]);
+  } finally { verifier.dispose(); cleanup.forEach(fn => fn?.()); }
+});
+
 test('slow camera inference cannot starve artwork acceptance between repeated OCR deadlines', async () => {
   let now=0,interval,current;const accepted=[];
   const runtime=createRuntime({globals:{Date:class extends Date{static now(){return now;}},setInterval:fn=>{interval=fn;return 1;}}});
@@ -681,6 +856,51 @@ test('OCR loading is bounded per job and explicit disposal prevents a late worke
   assert.equal(terminated,1);assert.equal(reader.worker,null);reader.dispose();
 });
 
+test('a cancelled ordinary card drains without changing parameters on the next read or losing warm OCR', async () => {
+  const jobs = [];
+  let terminated = 0;
+  const reader = new CardTextReader();
+  reader.worker = { terminate: async () => { terminated++; } };
+  reader.readWithinBudget = (_crop, options) => new Promise(resolve => jobs.push({ resolve, signal: options.signal }));
+  const abort = new AbortController();
+  const first = reader.read({}, { signal: abort.signal });
+  const cancelled = assert.rejects(first, /cancelled/);
+  abort.abort();
+  const next = reader.read({}, {});
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].signal.aborted, true);
+  jobs[0].resolve(reading());
+  await cancelled; await tick();
+  assert.equal(jobs.length, 2);
+  jobs[1].resolve(reading('Ahri', 'RAD SP1/005'));
+  assert.equal((await next).cardId, 'ahri');
+  assert.equal(terminated, 0);
+  reader.dispose();
+});
+
+test('a stuck cancelled OCR call is terminated after a bounded grace period, even before its deadline', async () => {
+  const timers = new Map();
+  const Reader = createRuntime({ globals: {
+    setTimeout: (callback, delay) => { timers.set(delay, callback); return delay; },
+    clearTimeout: id => timers.delete(id),
+  } }).load('src/lib/cardTextReader.js').CardTextReader;
+  const reader = new Reader({ now: () => 0 });
+  let terminated = 0, finish;
+  reader.worker = { terminate: async () => { terminated++; } };
+  reader.readWithinBudget = () => new Promise(resolve => { finish = resolve; });
+  const abort = new AbortController();
+  const cancelled = assert.rejects(reader.read({}, { signal: abort.signal, deadline: 2000 }), /cancelled/);
+  abort.abort();
+  assert.equal(terminated, 0);
+  assert.ok(timers.has(2000));
+  timers.get(250)();
+  await cancelled;
+  assert.equal(terminated, 1);
+  assert.equal(timers.size, 0);
+  finish(reading()); await tick();
+  assert.equal(reader.worker, null);
+});
+
 test('a timed-out card job can leave shared initialization warm for a later fresh card', async () => {
   let initialize,terminated=0;
   const Reader=createRuntime({globals:{setTimeout,clearTimeout}}).load('src/lib/cardTextReader.js').CardTextReader;
@@ -691,9 +911,9 @@ test('a timed-out card job can leave shared initialization warm for a later fres
   reader.dispose();assert.equal(terminated,1);
 });
 
-function manualFixture() {
+function manualFixture(globals = {}) {
   let finish, calls=0;
-  const runtime=createRuntime({mocks:{
+  const runtime=createRuntime({globals,mocks:{
     'src/hooks/useCamera.js':{useCamera:()=>({isActive:true,captureFrame:()=>({}),stopCamera(){}})},
     'src/hooks/useCardDetection.js':{useCardDetection:()=>({isProcessing:false,detectSingleFrame:()=>{calls++;return new Promise(resolve=>{finish=resolve;});}})},
   }});
@@ -719,6 +939,37 @@ test('repeated manual taps cannot start overlapping recognition or add duplicate
   f.complete();await first;assert.equal(f.scan().pendingCards.length,1);assert.equal(f.scan().pendingCards[0].quantity,1);
 });
 
+test('leaving Scan retires a pending SNAP even if the user switches back before detection finishes', async () => {
+  const f = manualFixture();
+  const job = f.scan().onSnapScan();
+  componentProps(f.app.render(), 'BottomTabBar').onTabChange('collection');
+  componentProps(f.app.render(), 'BottomTabBar').onTabChange('scan');
+  f.scan();
+  f.complete();
+  await job;
+  assert.equal(f.scan().pendingCards.length, 0);
+  const next = f.scan().onSnapScan();
+  f.complete();
+  await next;
+  assert.equal(f.scan().pendingCards.length, 1);
+});
+
+test('changing scan settings cancels a SNAP retry without reopening the old candidate review', async () => {
+  let retry;
+  const f = manualFixture({ setTimeout: (callback, ms) => { if (ms === 125) retry = callback; } });
+  const job = f.scan().onSnapScan();
+  f.complete({ quality, reviewCandidates: cards, textVerification: { status: 'pending' } });
+  await tick();
+  f.scan().onUpdateScanSetFilter('OGN');
+  f.scan();
+  retry();
+  await tick();
+  assert.equal(f.calls, 1);
+  await job;
+  assert.equal(nodes(f.app.render(), node => node.type?.name === 'ManualScanReview').length, 0);
+  assert.equal(f.scan().pendingCards.length, 0);
+});
+
 test('a manual tap cannot bypass the auto-scan duplicate lock', async () => {
   const f=manualFixture();f.scan().onToggleAutoScan();assert.equal(f.scan().autoScanEnabled,true);
   await f.scan().onSnapScan();assert.equal(f.calls,0);
@@ -727,4 +978,45 @@ test('a manual tap cannot bypass the auto-scan duplicate lock', async () => {
 test('a camera tap cannot queue a second card while debug auto-scan owns the camera', async () => {
   const f=manualFixture();f.scan().onDebugChange(true);assert.equal(f.scan().debugEnabled,true);
   await f.scan().onSnapScan();assert.equal(f.calls,0);assert.equal(f.scan().pendingCards.length,0);
+});
+
+test('late PNG preparation cannot dispatch to a retired OCR worker or interrupt a new read', async () => {
+  const pending = [], calls = [], timers = new Map();
+  const context = {
+    drawImage() {}, fillRect() {}, putImageData() {},
+    getImageData: (_, __, width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4).fill(255) }),
+    createImageData: (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
+  };
+  const runtime = createRuntime({ globals: {
+    document: { createElement: () => ({ getContext: () => context, toBlob: done => pending.push(done) }) },
+    setTimeout: (callback, delay) => { timers.set(delay, callback); return delay; },
+    clearTimeout: id => timers.delete(id),
+  } });
+  const Reader = runtime.load('src/lib/cardTextReader.js').CardTextReader;
+  const reader = new Reader({ now: () => 0, createWorker: async () => ({
+    setParameters: async () => calls.push('params'),
+    recognize: async () => { calls.push('read'); return { data: {} }; },
+    terminate: async () => calls.push('terminate'),
+  }) });
+  const crop = { width: 500, height: 700 }, options = { hint: cards[0], index, deadline: 2000 };
+  const first = assert.rejects(reader.read(crop, options), /cancelled/);
+  await tick();
+  assert.equal(pending.length, 1);
+  timers.get(2000)();
+  await first;
+  assert.deepEqual(calls, [], 'an idle worker survives an encoding timeout');
+  reader.dispose();
+  const controller = new AbortController();
+  const second = assert.rejects(reader.read(crop, { ...options, signal: controller.signal }), /cancelled/);
+  await tick();
+  assert.equal(pending.length, 2);
+  pending[0]({ arrayBuffer: async () => new ArrayBuffer(4) });
+  await tick();
+  controller.abort();
+  await second;
+  pending[1]({ arrayBuffer: async () => new ArrayBuffer(4) });
+  await tick();
+  assert.deepEqual(calls, ['terminate']);
+  assert.equal(timers.size, 0);
+  reader.dispose();
 });

@@ -14,19 +14,21 @@ import { useCamera } from './hooks/useCamera.js';
 import { useCardDetection } from './hooks/useCardDetection.js';
 import { useAutoScan } from './hooks/useAutoScan.js';
 import { useScanSound } from './hooks/useScanSound.js';
-import { downloadCSV, validateForExport, EXPORT_FORMATS } from './lib/csvExporter.js';
-import { getMatcher } from './lib/cardMatcher.js';
-import { buildScanSetOptions, summarizeScanSetCoverage } from './lib/scanSets.js';
+import { downloadCSV, validateForExport, getExportWarning, EXPORT_FORMATS } from './lib/csvExporter.js';
+import { getMatcher, mergeCardDatabases } from './lib/cardMatcher.js';
+import { buildScanSetOptions } from './lib/scanSets.js';
 import { isDesktopRuntime } from './lib/runtime.js';
 import { invokeDesktopCommand } from './lib/desktopBridge.js';
 import { checkForAppUpdate, downloadAndInstallAppUpdate, relaunchApp } from './lib/appUpdater.js';
 import { fetchExchangeRatesFromEcb, fetchPriceSnapshotCsvFromGithub, importPriceSnapshotCsv, loadStoredPriceMeta, isPriceSnapshotCurrent, PRICE_SOURCE_LABEL, PRICE_SOURCE_URL } from './lib/priceSync.js';
-import { getPriceRecords } from './lib/indexedDB.js';
+import { getPriceRecords, clearPriceCache } from './lib/indexedDB.js';
 import { FALLBACK_EXCHANGE_RATE_DATE, normalizeExchangeRates, normalizePriceCurrency } from './lib/priceFormat.js';
 import { isFoilOnly } from './data/sampleCards.js';
 import { normalizeCameraProfile } from './lib/cameraControls.js';
 import { isReliableScanResult } from './lib/scanQuality.js';
-import { createCardEntry, createEntryId, restoreCardEntries, getCardVariantKey, mergeCardEntries, matchesPendingScan } from './lib/collection.js';
+import { createCardEntry, createEntryId, getCardVariantKey, mergeCardEntries, matchesPendingScan } from './lib/collection.js';
+import { downloadJson } from './lib/libraryStorage.js';
+import { encodeBackup, decodeBackup, MAX_BACKUP_BYTES } from './lib/libraryBackup.js';
 import { persistUserSnapshot } from './lib/userStorage.js';
 import { SCAN_SOUND_STORAGE_KEY } from './lib/scanSound.js';
 import { CardRectifier } from './lib/cardRectifier.js';
@@ -40,9 +42,6 @@ import { emitScanDiagnostic } from './lib/scanDiagnostics.js';
 
 // ─── State persistence helpers ──────────────────────────────
 const STORAGE_KEYS = {
-  SCANNED_CARDS: 'riftbound_scanned_cards',
-  PENDING_CARDS: 'riftbound_pending_cards',
-  RECENT_PENDING_SCAN_EVENTS: 'riftbound_recent_pending_scan_events',
   BATCH_DEFAULTS: 'riftbound_batch_defaults',
   MODEL_PREFERENCE: 'riftbound_model_preference',
   EXPORT_FORMAT: 'riftbound_export_format',
@@ -64,10 +63,11 @@ const APP_UPDATE_IDLE_STATE = {
 };
 const APP_UPDATE_BUSY_STATUSES = new Set(['checking', 'downloading', 'installing', 'relaunching']);
 
-function saveToStorage(key, data) {
+function writePreference(key, data, onError) {
   try {
     localStorage.setItem(key, JSON.stringify(data));
   } catch (err) {
+    onError(true);
     console.warn('[Storage] Failed to save:', err);
   }
 }
@@ -82,22 +82,37 @@ function loadFromStorage(key, fallback) {
   }
 }
 
-function mergeCardDatabases(existingDatabase, updateDatabase) {
-  const cardsById = new Map(
-    (existingDatabase?.cards || []).map((card) => [card.id, card])
-  );
+// Rapid edits may share one render. Only user edits keep the same origin.
+// A scan, import or split creates a new row object even if the ID is reused.
+const editOrigins = new WeakMap();
+const editOrigin = entry => editOrigins.get(entry) ?? entry;
 
-  for (const card of updateDatabase?.cards || []) {
-    cardsById.set(card.id, card);
+function editableRow(rows, visible) {
+  const entry = rows.find(row => row.entryId === visible?.entryId);
+  if (!entry || editOrigin(entry) !== editOrigin(visible)) {
+    throw new Error('This row changed. Check its copies and try again.');
   }
-
-  return {
-    gridSize: updateDatabase?.gridSize || existingDatabase?.gridSize,
-    cards: [...cardsById.values()],
-  };
+  return entry;
 }
 
-export default function App() {
+function editEntry(entry, patch) {
+  const { quantityDelta, ...fields } = patch;
+  if (Number.isSafeInteger(quantityDelta)) fields.quantity = Math.max(1, entry.quantity + quantityDelta);
+  const next = createCardEntry({ ...entry, ...fields, entryId: entry.entryId });
+  editOrigins.set(next, editOrigin(entry));
+  return next;
+}
+
+function addRecent(events, entry, scanTimestamp) {
+  return [...events, {
+    entryId: entry.entryId,
+    cardId: entry.cardData.id,
+    variantKey: getCardVariantKey(entry),
+    scanTimestamp,
+  }].slice(-12);
+}
+
+export default function App({ library }) {
   // ─── App State ─────────────────────────────────────────────
   const [isLoading, setIsLoading] = useState(true);
   const [loadProgress, setLoadProgress] = useState(0);
@@ -106,16 +121,13 @@ export default function App() {
   const [initErrorType, setInitErrorType] = useState(null);
   const [runtimeInfo, setRuntimeInfo] = useState(null);
 
-  // Scanning
-  const [pendingCards, setPendingCards] = useState(() =>
-    restoreCardEntries(loadFromStorage(STORAGE_KEYS.PENDING_CARDS, []))
-  );
-  const [recentPendingScanEvents, setRecentPendingScanEvents] = useState(() =>
-    loadFromStorage(STORAGE_KEYS.RECENT_PENDING_SCAN_EVENTS, [])
-  );
-  const [scannedCards, setScannedCards] = useState(() =>
-    restoreCardEntries(loadFromStorage(STORAGE_KEYS.SCANNED_CARDS, []))
-  );
+  const [cards, setCards] = useState(library.current);
+  const { scannedCards, pendingCards, recentPendingScanEvents } = cards;
+  const [saveError, setSaveError] = useState(null);
+  const [preferenceError, setPreferenceError] = useState(false);
+  const saveToStorage = useCallback((key, data) => writePreference(key, data, setPreferenceError), []);
+  const [undo, setUndo] = useState(null);
+  const installing = useRef(false);
 
   // UI
   const [activeTab, setActiveTab] = useState('scan');
@@ -213,7 +225,7 @@ export default function App() {
   const camera = useCamera({ deviceId: cameraDeviceId, profile: cameraProfile });
   const detection = useCardDetection({ scanSetFilter, cropRefiner: scannerExperiments.perspective ? refineCardCrop : null, textVerifier,
     recognitionContext: `${cameraDeviceId}:${cameraProfile}:${camera.facingMode}:${activeTab}:${modelPreference}`, cameraIsActive: camera.isActive });
-  const scanSound = useScanSound();
+  const scanSound = useScanSound(setPreferenceError);
   const cardDatabaseInputRef = useRef(null);
 
   const priceByCardId = useMemo(() => new Map(priceRecords.map((record) => [record.cardId, record])), [priceRecords]);
@@ -231,14 +243,13 @@ export default function App() {
     : 'Unknown';
   const cardDatabaseUpdatedAt = detection.detectorState === 'ready' ? matcher.databaseUpdatedAt : null;
   const cardDatabaseSetCoverage = detection.detectorState === 'ready'
-    ? summarizeScanSetCoverage(matcher.cards)
+    ? matcher.databaseSetCoverage
     : { count: 0, fullLabel: 'Unknown', label: 'Unknown' };
+  const pricedCards = useMemo(() => matcher.cards.filter(card => priceByCardId.has(card.id)).length,
+    [priceByCardId, matcher.revision]);
   const appUpdateBusy = APP_UPDATE_BUSY_STATUSES.has(appUpdateState.status);
   const userSnapshotRef = useRef(null);
   userSnapshotRef.current = {
-    [STORAGE_KEYS.SCANNED_CARDS]: scannedCards,
-    [STORAGE_KEYS.PENDING_CARDS]: pendingCards,
-    [STORAGE_KEYS.RECENT_PENDING_SCAN_EVENTS]: recentPendingScanEvents,
     [STORAGE_KEYS.BATCH_DEFAULTS]: batchDefaults,
     [STORAGE_KEYS.MODEL_PREFERENCE]: modelPreference,
     [STORAGE_KEYS.EXPORT_FORMAT]: exportFormat,
@@ -325,21 +336,27 @@ export default function App() {
   }, [refreshCameraDevices]);
 
   useEffect(() => {
-    if (!cameraDeviceId || cameraDevices.length === 0) return;
+    if (!cameraDeviceId || !cameraDevices.some(device => device.deviceId)) return;
     const deviceStillExists = cameraDevices.some((device) => device.deviceId === cameraDeviceId);
     if (!deviceStillExists) {
       setCameraDeviceId('');
     }
   }, [cameraDeviceId, cameraDevices]);
 
-  // Restart camera when switching back to scan tab (video element was destroyed on unmount)
+  // The scan tab owns the stream. Invalidate outstanding permission requests
+  // as well, even if the camera has not started yet.
   const prevTabRef = useRef(activeTab);
+  const resumeCamera = useRef(false);
   useEffect(() => {
-    if (activeTab === 'scan' && prevTabRef.current !== 'scan' && camera.isActive) {
+    if (prevTabRef.current === 'scan' && activeTab !== 'scan') {
+      resumeCamera.current = camera.isActive && scanCameraVisible;
+      camera.stopCamera();
+    } else if (activeTab === 'scan' && prevTabRef.current !== 'scan' && resumeCamera.current) {
+      resumeCamera.current = false;
       camera.startCamera();
     }
     prevTabRef.current = activeTab;
-  }, [activeTab, camera.isActive, camera.startCamera]);
+  }, [activeTab, camera.isActive, camera.startCamera, camera.stopCamera, scanCameraVisible]);
 
   // ─── Notifications ─────────────────────────────────────────
   const notificationTimeoutRef = useRef(null);
@@ -421,41 +438,35 @@ export default function App() {
     return { message, type: 'unknown' };
   }, []);
 
-  const initializeApp = useCallback(async () => {
-    try {
-      setInitError(null);
-      setInitErrorType(null);
-
-      // Stage 1: Initialize YOLO detector (warmup) with model preference
-      setLoadStage('model');
-      setLoadProgress(0.2);
-      await detection.initDetector(modelPreference);
-      setLoadProgress(0.5);
-
-      // Stage 2: Initialize card matcher (loads card-hashes.json or local DB)
-      setLoadStage('matcher');
-      const matcher = getMatcher();
-      await matcher.initialize();
-      setScanSetOptions(buildScanSetOptions(matcher.cards));
-      setLoadProgress(0.85);
-
-      // Done
-      setLoadStage('ready');
-      setLoadProgress(1);
-      await new Promise(r => setTimeout(r, 400));
-      setIsLoading(false);
-    } catch (error) {
-      console.error('[App] Initialization error:', error);
-      const formatted = formatInitError(error);
-      setInitError(formatted.message);
-      setInitErrorType(formatted.type);
-      setIsLoading(false);
-    }
-  }, [detection.initDetector, formatInitError, modelPreference]);
-
   useEffect(() => {
-    initializeApp();
-  }, [initializeApp]);
+    let cancelled = false;
+    setInitError(null);
+    setInitErrorType(null);
+    setLoadStage('model');
+    setLoadProgress(0.2);
+    // Start after StrictMode's setup/cleanup cycle so its first teardown cannot
+    // dispose the new visual worker while the model is warming.
+    Promise.resolve().then(async () => {
+      if (cancelled) return;
+      const results = await Promise.allSettled([
+        detection.initDetector(modelPreference),
+        matcher.ready ? Promise.resolve() : matcher.initialize(),
+      ]);
+      if (cancelled) return;
+      const failure = results.find(item => item.status === 'rejected');
+      if (failure) {
+        const formatted = formatInitError(failure.reason);
+        setInitError(formatted.message);
+        setInitErrorType(formatted.type);
+      } else {
+        setScanSetOptions(buildScanSetOptions(matcher.cards));
+        setLoadStage('ready');
+        setLoadProgress(1);
+      }
+      setIsLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [detection.initDetector, formatInitError, modelPreference, matcher]);
 
   useEffect(() => {
     refreshPriceCache();
@@ -477,11 +488,7 @@ export default function App() {
 
       try {
         const matcher = getMatcher();
-        const existingCardIds = [...new Set(
-          matcher.cards
-            .map((card) => String(card.id || '').trim())
-            .filter(Boolean)
-        )];
+        const request = matcher.getUpdateRequest();
         const unlisten = await listen(CARD_DATABASE_PROGRESS_EVENT, (event) => {
           const progress = event.payload || {};
           const percent = Number(progress.percent);
@@ -499,16 +506,19 @@ export default function App() {
 
         let text;
         try {
-          text = await invokeDesktopCommand('update_card_database', { existingCardIds });
+          text = await invokeDesktopCommand('update_card_database', request);
         } finally {
           unlisten();
         }
 
         const updateDatabase = JSON.parse(text);
-        const mergedDatabase = mergeCardDatabases(
-          { gridSize: matcher.gridSize, cards: matcher.cards },
-          updateDatabase
-        );
+        const mergedDatabase = mergeCardDatabases(matcher, updateDatabase);
+        if (!mergedDatabase) {
+          showNotification(updateDatabase.skippedCards > 0
+            ? updateDatabase.skippedCards + ' cards could not be downloaded. Run the update again to retry.'
+            : 'Card database is already up to date.', 'info');
+          return;
+        }
         setUpdateTask({
           title: 'Updating card database',
           detail: 'Importing the refreshed matcher database...',
@@ -520,12 +530,6 @@ export default function App() {
         }
         setUpdateTask({
           title: 'Updating card database',
-          detail: 'Refreshing local set filters...',
-          progress: 0.98,
-        });
-        setScanSetOptions(buildScanSetOptions(getMatcher().cards));
-        setUpdateTask({
-          title: 'Updating card database',
           detail: 'Card database update complete.',
           progress: 1,
         });
@@ -533,7 +537,7 @@ export default function App() {
         return;
       } catch (error) {
         console.error('[App] Desktop card database update error:', error);
-        showNotification(`Card database update failed: ${error.message}`, 'error');
+        showNotification(`Card database update failed: ${error?.message || String(error)}`, 'error');
         return;
       } finally {
         setCardDatabaseBusy(false);
@@ -556,12 +560,24 @@ export default function App() {
     try {
       const text = await file.text();
       await processCardDatabaseText(text);
-      setScanSetOptions(buildScanSetOptions(getMatcher().cards));
     } catch (error) {
       console.error('[App] Card database import error:', error);
-      showNotification(`Card database update failed: ${error.message}`, 'error');
+      showNotification(`Card database update failed: ${error?.message || String(error)}`, 'error');
     }
   }, [processCardDatabaseText, showNotification]);
+
+  const handleClearPriceCache = async () => {
+    if (priceSyncBusy || !window.confirm('Remove the downloaded price snapshot and exchange rates? You can download them again.')) return;
+    setPriceSyncBusy(true);
+    try {
+      await clearPriceCache();
+      setPriceRecords([]);
+      setPriceSyncMeta(null);
+      showNotification('Price cache cleared', 'success');
+    } catch (error) {
+      showNotification('Could not clear prices. ' + error.message, 'error');
+    } finally { setPriceSyncBusy(false); }
+  };
 
   const handleImportPriceSnapshot = useCallback(async () => {
     if (priceSyncBusy) {
@@ -609,7 +625,7 @@ export default function App() {
       const rateLabel = result.exchangeRate
         ? `, ${result.exchangeRate.exchangeRateFallback ? 'fallback' : 'ECB'} FX ${result.exchangeRate.exchangeRateDate || 'latest'}`
         : '';
-      showNotification(`Price cache updated from GitHub — ${result.matchedRows}/${result.totalRows} cards matched${rateLabel}`, 'success');
+      showNotification(`Price cache updated from GitHub — ${result.matchedRows}/${getMatcher().cards.length} database cards priced${rateLabel}`, 'success');
     } catch (error) {
       console.error('[App] Price import error:', error);
       showNotification(`Price update failed: ${error.message}`, 'error');
@@ -716,8 +732,10 @@ export default function App() {
           progress,
         }));
       }, { beforeInstall: async () => {
+        installing.current = true;
         camera.stopCamera();
         await yieldToPaint();
+        await library.flush();
         persistUserSnapshot(userSnapshotRef.current);
       } });
 
@@ -730,6 +748,7 @@ export default function App() {
       showNotification('Update installed. Restarting...', 'success');
       await relaunchApp();
     } catch (error) {
+      installing.current = false;
       const message = error?.message || 'Update installation failed.';
       console.error('[App] App update install failed:', error);
       setAppUpdateState((previous) => ({
@@ -741,7 +760,7 @@ export default function App() {
       }));
       showNotification(`Update install failed: ${message}`, 'error');
     }
-  }, [appUpdateBusy, appUpdateState.update, showNotification, camera.stopCamera, yieldToPaint]);
+  }, [appUpdateBusy, appUpdateState.update, showNotification, camera.stopCamera, yieldToPaint, library]);
 
   const hasCheckedForAppUpdate = useRef(false);
   useEffect(() => {
@@ -772,18 +791,6 @@ export default function App() {
 
   // ─── State persistence ───────────────────────────────────
   useEffect(() => {
-    saveToStorage(STORAGE_KEYS.SCANNED_CARDS, scannedCards);
-  }, [scannedCards]);
-
-  useEffect(() => {
-    saveToStorage(STORAGE_KEYS.PENDING_CARDS, pendingCards);
-  }, [pendingCards]);
-
-  useEffect(() => {
-    saveToStorage(STORAGE_KEYS.RECENT_PENDING_SCAN_EVENTS, recentPendingScanEvents);
-  }, [recentPendingScanEvents]);
-
-  useEffect(() => {
     saveToStorage(STORAGE_KEYS.BATCH_DEFAULTS, batchDefaults);
   }, [batchDefaults]);
 
@@ -800,7 +807,7 @@ export default function App() {
   }, [scanSetFilter]);
 
   useEffect(() => {
-    if (scanSetFilter.length === 0) return;
+    if (scanSetFilter.length === 0 || scanSetOptions.length <= 1) return;
 
     const availableSets = new Set(scanSetOptions.filter((option) => option.value !== 'all').map((option) => option.value));
     const nextSelection = scanSetFilter.filter((setCode) => availableSets.has(setCode));
@@ -809,38 +816,62 @@ export default function App() {
     }
   }, [scanSetFilter, scanSetOptions]);
 
-  // Force save on page visibility change
   useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        saveToStorage(STORAGE_KEYS.SCANNED_CARDS, scannedCards);
-        saveToStorage(STORAGE_KEYS.PENDING_CARDS, pendingCards);
-        saveToStorage(STORAGE_KEYS.RECENT_PENDING_SCAN_EVENTS, recentPendingScanEvents);
-        saveToStorage(STORAGE_KEYS.BATCH_DEFAULTS, batchDefaults);
-        saveToStorage(STORAGE_KEYS.MODEL_PREFERENCE, modelPreference);
-        saveToStorage(STORAGE_KEYS.EXPORT_FORMAT, exportFormat);
-      }
+    const guard = event => {
+      if (!library.dirty) return;
+      event.preventDefault();
+      event.returnValue = true;
     };
+    window.addEventListener('beforeunload', guard);
+    return () => window.removeEventListener('beforeunload', guard);
+  }, [library]);
 
-    const handleBeforeUnload = () => {
-      saveToStorage(STORAGE_KEYS.SCANNED_CARDS, scannedCards);
-      saveToStorage(STORAGE_KEYS.PENDING_CARDS, pendingCards);
-      saveToStorage(STORAGE_KEYS.RECENT_PENDING_SCAN_EVENTS, recentPendingScanEvents);
-      saveToStorage(STORAGE_KEYS.BATCH_DEFAULTS, batchDefaults);
-      saveToStorage(STORAGE_KEYS.MODEL_PREFERENCE, modelPreference);
-      saveToStorage(STORAGE_KEYS.EXPORT_FORMAT, exportFormat);
-    };
+  const changeCards = useCallback((transform, onSaved, undoLabel, restorePreferences) => {
+    if (installing.current) return false;
+    try {
+      return library.change(transform, (next, previous) => {
+        setCards(next);
+        setSaveError(null);
+        setUndo(undoLabel ? { label: undoLabel, previous, next, restorePreferences } : null);
+        onSaved?.(next, previous);
+      }, setSaveError);
+    } catch (error) {
+      showNotification('Change rejected. ' + error.message, 'error');
+      return false;
+    }
+  }, [library, showNotification]);
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    window.addEventListener('pagehide', handleBeforeUnload);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-      window.removeEventListener('pagehide', handleBeforeUnload);
-    };
-  }, [scannedCards, pendingCards, recentPendingScanEvents, batchDefaults, modelPreference, exportFormat]);
+  const preferences = { batchDefaults, exportFormat, priceCurrency, scanSetFilter,
+    scanSound: scanSound.settings, scanOverlayEnabled };
+  const applyPreferences = values => {
+    setBatchDefaults(values.batchDefaults);
+    setExportFormat(values.exportFormat);
+    setPriceCurrency(values.priceCurrency);
+    setScanSetFilter(values.scanSetFilter);
+    scanSound.updateSettings(values.scanSound);
+    setScanOverlayEnabled(values.scanOverlayEnabled);
+  };
+  const backupCards = () => {
+    try { downloadJson(encodeBackup(library.draft, preferences)); }
+    catch (error) { window.alert('Could not create backup. ' + error.message); }
+  };
+  const restoreBackup = async file => {
+    try {
+      if (file.size > MAX_BACKUP_BYTES) throw new Error('Backup file is too large.');
+      const backup = decodeBackup(await file.text(), matcher.cards);
+      await library.flush();
+      const { scannedCards: collection, pendingCards: pending } = backup.data;
+      const count = rows => rows.reduce((total, entry) => total + entry.quantity, 0);
+      if (!window.confirm('Replace your collection, pending cards and portable settings with this backup?\n' +
+        count(collection) + ' collected and ' + count(pending) + ' pending copies.')) return;
+      changeCards(() => backup.data, () => {
+        applyPreferences(backup.preferences);
+        showNotification('Backup restored', 'success');
+      }, 'restore', preferences);
+    } catch (error) {
+      window.alert('Could not restore backup. ' + error.message);
+    }
+  };
 
   // ─── Refs for use in callbacks without stale closures ──
   const batchDefaultsRef = useRef(batchDefaults);
@@ -849,21 +880,16 @@ export default function App() {
     return isReliableScanResult(result, AUTOMATIC_ARTWORK_MINIMUM);
   }, []);
 
-  const recordRecentPendingScan = useCallback((entry, timestamp) => {
-    setRecentPendingScanEvents((prev) => [...prev, {
-      cardId: entry.cardData.id,
-      variantKey: getCardVariantKey(entry),
-      scanTimestamp: timestamp,
-    }].slice(-12));
-  }, []);
-
-  const mergeCardsIntoCollection = useCallback((cardsToAdd) => {
-    setScannedCards((prev) => mergeCardEntries(prev, cardsToAdd));
-  }, []);
-
-  const queuePendingEntry = useCallback((entry) => {
-    setPendingCards((prev) => mergeCardEntries(prev, [entry]));
-    recordRecentPendingScan(entry, entry.scanTimestamp);
+  const queuePendingEntry = useCallback((entry, afterSave) => changeCards(previous => {
+    const pending = mergeCardEntries(previous.pendingCards, [entry]);
+    const key = getCardVariantKey(entry);
+    const target = pending.find(item => getCardVariantKey(item) === key);
+    return {
+      ...previous,
+      pendingCards: pending,
+      recentPendingScanEvents: addRecent(previous.recentPendingScanEvents, target, entry.scanTimestamp),
+    };
+  }, () => {
     setScanAddAnimation({
       key: entry.entryId,
       cardData: entry.cardData,
@@ -871,31 +897,25 @@ export default function App() {
     });
     showNotification('+ ' + entry.cardData.name + (entry.quantity > 1 ? ' x' + entry.quantity : ''), 'success');
     navigator.vibrate?.(50);
-  }, [priceByCardId, recordRecentPendingScan, showNotification]);
+    afterSave?.();
+  }), [changeCards, priceByCardId, showNotification]);
 
   const handleCardDetected = useCallback((result) => {
-    if (result?.acceptedByFakeScan) return false;
-    if (!result?.cardData?.id || !passesScanThreshold(result)) return false;
-    queuePendingEntry(createCardEntry({
+    if (result?.acceptedByFakeScan || !result?.cardData?.id || !passesScanThreshold(result)) return false;
+    return queuePendingEntry(createCardEntry({
       cardData: result.cardData,
       confidence: result.confidence,
       similarity: result.similarity,
       scanTimestamp: result.timestamp,
-    }, batchDefaultsRef.current));
-    scanSound.playScanAccepted();
-    emitScanDiagnostic('queued',{result});
-    return true;
+    }, batchDefaultsRef.current), () => {
+      scanSound.playScanAccepted();
+      emitScanDiagnostic('queued', { result });
+    });
   }, [passesScanThreshold, queuePendingEntry, scanSound.playScanAccepted]);
 
   const handleAddPendingCard = useCallback((cardData, options = {}) => {
-    if (!cardData) return;
-    queuePendingEntry(createCardEntry({
-      cardData,
-      ...options,
-      confidence: 1,
-      similarity: 1,
-      manualAdded: true,
-    }, batchDefaultsRef.current));
+    if (!cardData) return false;
+    return queuePendingEntry(createCardEntry({ cardData, ...options, manualAdded: true }, batchDefaultsRef.current));
   }, [queuePendingEntry]);
 
   const captureAcceptedDebugScan = useCallback(result => {
@@ -924,8 +944,11 @@ export default function App() {
     if (!value) setScannerExperiments(normalizeScannerExperiments(null));
   }, []);
 
+  const cameraReady = !saveError && camera.isActive && activeTab === 'scan' && scanCameraVisible;
+  const scanContext = JSON.stringify([activeTab, scanCameraVisible, scanSetFilter, debugEnabled, scannerExperiments,
+    cameraDeviceId, cameraProfile, camera.facingMode, modelPreference, matcher.revision]);
   const autoScan = useAutoScan({
-    cameraIsActive: camera.isActive && activeTab === 'scan' && scanCameraVisible,
+    cameraIsActive: cameraReady,
     isProcessing: detection.isProcessing || (debugEnabled && debugCapture.pendingCount >= 3),
     detectSingleFrame: detection.detectSingleFrame,
     captureFrame: camera.captureFrame,
@@ -934,142 +957,163 @@ export default function App() {
     resetRecognition: detection.resetRecognition,
     debugEnabled,
     onDebugAccepted: captureAcceptedDebugScan,
-    recognitionContext: JSON.stringify([activeTab, scanCameraVisible, scanSetFilter, debugEnabled, scannerExperiments,
-      cameraDeviceId, cameraProfile, camera.facingMode, modelPreference, matcher.revision]),
+    recognitionContext: scanContext,
   });
 
-  const snapBusyRef = useRef(false);
-  const [manualScanReview, setManualScanReview] = useState(null);
-  useEffect(() => { setManualScanReview(null); }, [activeTab, camera.isActive, scanSetFilter, autoScan.autoScanEnabled, autoScan.fakeScanEnabled]);
-  const autoEnabledRef = useRef(autoScan.autoScanEnabled || autoScan.fakeScanEnabled);
-  autoEnabledRef.current = autoScan.autoScanEnabled || autoScan.fakeScanEnabled;
+  const snapContext = cameraReady && !autoScan.autoScanEnabled && !autoScan.fakeScanEnabled ? scanContext : null;
+  const snapJobRef = useRef(null);
+  // Invalidate a pending frame or retry even if the user switches back before it finishes.
+  if (snapJobRef.current && snapJobRef.current.context !== snapContext) snapJobRef.current = null;
+  const [review, setManualScanReview] = useState(null);
+  const manualScanReview = review?.context === snapContext ? review.result : null;
+  useEffect(() => { setManualScanReview(null); }, [snapContext]);
+  useEffect(() => () => { snapJobRef.current = null; }, []);
 
   const handleSnapScan = useCallback(async () => {
-    if (!camera.isActive || detection.isProcessing || snapBusyRef.current || autoEnabledRef.current || manualScanReview) return;
-    snapBusyRef.current = true;
+    if (!snapContext || detection.isProcessing || snapJobRef.current || manualScanReview) return;
+    const job = { context: snapContext, revision: matcher.revision };
+    snapJobRef.current = job;
+    const isCurrent = () => snapJobRef.current === job && matcher.revision === job.revision;
     try {
       textVerifier?.reset();
       let result;
       const deadline = Date.now() + 2000;
       do {
-        result = await detection.detectSingleFrame(camera.captureFrame, { includeCandidate: true, includeReview: true });
-        if (passesScanThreshold(result) || !textVerifier ||
-          (result && result.textVerification?.status !== 'pending')) break;
+        if (!isCurrent()) return;
+        const frame = await detection.detectSingleFrame(camera.captureFrame, { includeCandidate: true, includeReview: true });
+        if (!isCurrent()) return;
+        if (!frame?.skipped) {
+          result = frame;
+          if (passesScanThreshold(result) || !textVerifier ||
+            (result && result.textVerification?.status !== 'pending')) break;
+        }
         if (Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 125));
       } while (Date.now() < deadline);
 
-      if (autoEnabledRef.current) return;
+      if (!isCurrent()) return;
       if (result?.matched && handleCardDetected(result)) {
         autoScan.setLastCardId(result.cardData.id);
       } else if (result?.quality?.acceptable && result.reviewCandidates?.length) {
-        setManualScanReview(result);
+        setManualScanReview({ context: snapContext, result });
       } else {
         showNotification('No card accepted — hold the card steady or review it manually', 'info');
       }
-    } finally { snapBusyRef.current = false; }
-  }, [camera.isActive, camera.captureFrame, detection, handleCardDetected, showNotification, autoScan, textVerifier, manualScanReview]);
+    } finally {
+      if (snapJobRef.current === job) snapJobRef.current = null;
+    }
+  }, [snapContext, matcher, camera.captureFrame, detection, handleCardDetected, showNotification, autoScan, textVerifier, manualScanReview, passesScanThreshold]);
 
-  const handleUpdatePendingCard = useCallback((entryId, patch) => {
-    setPendingCards((prev) => prev.map((entry) => entry.entryId === entryId
-      ? createCardEntry({ ...entry, ...patch, entryId: entry.entryId })
-      : entry));
-  }, []);
+  const handleUpdatePendingCard = useCallback((entryId, patch, recordDuplicate = false) => {
+    const visible = pendingCards.find(row => row.entryId === entryId);
+    changeCards(prev => {
+      const card = editableRow(prev.pendingCards, visible);
+      return {
+        ...prev,
+        pendingCards: prev.pendingCards.map(row => row === card ? editEntry(row, patch) : row),
+        recentPendingScanEvents: recordDuplicate
+          ? addRecent(prev.recentPendingScanEvents, card, Date.now()) : prev.recentPendingScanEvents,
+      };
+    });
+  }, [changeCards, pendingCards]);
 
-  const handleConfirmPending = useCallback((entryId) => {
-    const card = pendingCards.find((entry) => entry.entryId === entryId);
-    if (!card) return;
-    mergeCardsIntoCollection([card]);
-    setPendingCards((prev) => prev.filter((entry) => entry.entryId !== entryId));
-    setRecentPendingScanEvents((prev) => prev.filter((event) => !matchesPendingScan(event, card)));
-    showNotification(card.cardData.name + ' added to collection', 'success');
-  }, [mergeCardsIntoCollection, pendingCards, showNotification]);
+  const finishPending = useCallback((entryIds, confirmRows) => {
+    // A scan queued for disk can change an existing row without changing its ID.
+    // Only move the exact rows the user reviewed, preserving newer copies and recents.
+    const ids = entryIds && new Set(entryIds);
+    const visible = new Set(ids ? pendingCards.filter(row => ids.has(row.entryId)) : pendingCards);
+    if (!visible.size) return;
+    changeCards(prev => {
+      const selected = prev.pendingCards.filter(entry => visible.has(entry));
+      if (!selected.length) throw new Error('Pending rows changed. Review them and try again.');
+      const removedIds = new Set(selected.map(row => row.entryId));
+      return {
+        scannedCards: confirmRows ? mergeCardEntries(prev.scannedCards, selected) : prev.scannedCards,
+        pendingCards: prev.pendingCards.filter(entry => !visible.has(entry)),
+        recentPendingScanEvents: prev.recentPendingScanEvents.filter(event => event.entryId
+          ? !removedIds.has(event.entryId) : !selected.some(entry => matchesPendingScan(event, entry))),
+      };
+    }, (next, prev) => {
+      const count = prev.pendingCards.length - next.pendingCards.length;
+      if (count < visible.size) return showNotification('Changed rows kept pending. Review them and try again.');
+      showNotification(count + (confirmRows ? ' rows added to collection' : ' pending rows removed'), 'success');
+    }, confirmRows ? 'move to collection' : 'removal');
+  }, [changeCards, pendingCards, showNotification]);
 
-  const handleConfirmAllPending = useCallback(() => {
-    if (pendingCards.length === 0) return;
-    mergeCardsIntoCollection(pendingCards);
-    setPendingCards([]);
-    setRecentPendingScanEvents([]);
-    showNotification(pendingCards.length + ' card rows added to collection', 'success');
-  }, [mergeCardsIntoCollection, pendingCards, showNotification]);
-
-  const handleRemovePending = useCallback((entryId) => {
-    const card = pendingCards.find((entry) => entry.entryId === entryId);
-    setPendingCards((prev) => prev.filter((entry) => entry.entryId !== entryId));
-    if (card) setRecentPendingScanEvents((prev) => prev.filter((event) => !matchesPendingScan(event, card)));
-  }, [pendingCards]);
+  const handleConfirmPending = useCallback(id => finishPending([id], true), [finishPending]);
+  const handleConfirmAllPending = useCallback(ids => finishPending(ids, true), [finishPending]);
+  const handleRemovePending = useCallback(id => finishPending([id], false), [finishPending]);
+  const handleClearPending = useCallback(ids => finishPending(ids, false), [finishPending]);
 
   const handleAdjustPendingQuantity = useCallback((entryId, delta) => {
-    const card = pendingCards.find((entry) => entry.entryId === entryId);
-    if (!card || delta === 0) return;
-    if (card.quantity + delta <= 0) {
-      handleRemovePending(entryId);
-      return;
-    }
-    setPendingCards((prev) => prev.map((entry) => entry.entryId === entryId
-      ? { ...entry, quantity: Math.max(1, entry.quantity + delta) }
-      : entry));
-    if (delta > 0) recordRecentPendingScan(card, Date.now());
-  }, [handleRemovePending, pendingCards, recordRecentPendingScan]);
+    const card = library.draft.pendingCards.find(entry => entry.entryId === entryId);
+    if (!card || !Number.isSafeInteger(delta) || delta === 0) return;
+    if (card.quantity + delta <= 0) return handleRemovePending(entryId);
+    handleUpdatePendingCard(entryId, { quantityDelta: delta }, delta > 0);
+  }, [library, handleUpdatePendingCard, handleRemovePending]);
 
-  const handleClearPending = useCallback(() => {
-    setPendingCards([]);
-    setRecentPendingScanEvents([]);
-  }, []);
-
+  // Resolve indices against the rendered list, then mutate by stable row id.
   const handleUpdateCard = useCallback((index, updatedCard) => {
-    setScannedCards((prev) => prev.map((entry, i) => i === index
-      ? createCardEntry({ ...updatedCard, entryId: entry.entryId })
-      : entry));
-  }, []);
-
-  const handleRemoveCard = useCallback((index) => {
-    setScannedCards((prev) => prev.filter((_, i) => i !== index));
-  }, []);
-
-  const handleSplitCardVariant = useCallback((index) => {
-    setScannedCards((prev) => {
-      const card = prev[index];
-      if (!card || card.quantity < 2 || isFoilOnly(card.cardData)) return prev;
-      const updated = prev.map((entry, i) => i === index ? { ...entry, quantity: entry.quantity - 1 } : entry);
-      return mergeCardEntries(updated, [{
-        ...card,
-        entryId: createEntryId(),
-        quantity: 1,
-        foil: !card.foil,
-        scanTimestamp: Date.now(),
-      }]);
+    changeCards(prev => {
+      const card = editableRow(prev.scannedCards, scannedCards[index]);
+      return { ...prev, scannedCards: prev.scannedCards.map(row => row === card ? editEntry(row, updatedCard) : row) };
     });
-    showNotification('Separated 1 copy into the other finish', 'info');
-  }, [showNotification]);
+  }, [changeCards, scannedCards]);
+
+  const removeCollected = useCallback((rows, label) => {
+    const visible = new Set(rows);
+    changeCards(prev => {
+      const kept = prev.scannedCards.filter(row => !visible.has(row));
+      if (kept.length === prev.scannedCards.length) throw new Error('Collection changed. Check the rows and try again.');
+      return { ...prev, scannedCards: kept };
+    }, (next, prev) => {
+      if (prev.scannedCards.length - next.scannedCards.length < visible.size) {
+        showNotification('Changed rows kept in collection. Review them and try again.');
+      }
+    }, label);
+  }, [changeCards, showNotification]);
+
+  const handleRemoveCard = useCallback(index => {
+    removeCollected([scannedCards[index]], 'removal');
+  }, [removeCollected, scannedCards]);
+
+  const handleSplitCardVariant = useCallback(index => {
+    changeCards(prev => {
+      const card = editableRow(prev.scannedCards, scannedCards[index]);
+      if (card.quantity < 2 || isFoilOnly(card.cardData)) return prev;
+      const updated = prev.scannedCards.map(entry => entry === card ? { ...entry, quantity: entry.quantity - 1 } : entry);
+      return { ...prev, scannedCards: mergeCardEntries(updated, [{
+        ...card, entryId: createEntryId(), quantity: 1, foil: !card.foil, scanTimestamp: Date.now(),
+      }]) };
+    }, () => showNotification('Separated 1 copy into the other finish', 'info'), 'split');
+  }, [changeCards, scannedCards, showNotification]);
 
   const handleClearAll = useCallback(() => {
-    if (scannedCards.length === 0 || !confirm('Delete all cards from export list?')) return;
-    setScannedCards([]);
-  }, [scannedCards.length]);
+    if (!scannedCards.length || !window.confirm('Delete all cards from the collection?')) return;
+    removeCollected(scannedCards, 'clear collection');
+  }, [removeCollected, scannedCards]);
 
-  const handleAddCardToExport = useCallback((payload) => {
-    const entry = createCardEntry(payload, batchDefaultsRef.current);
-    mergeCardsIntoCollection([entry]);
-    showNotification('+ ' + entry.cardData.name, 'success');
-  }, [mergeCardsIntoCollection, showNotification]);
-
-  const handleAddCardsToExport = useCallback((payloads) => {
-    mergeCardsIntoCollection(payloads.map((payload) => createCardEntry(payload, batchDefaultsRef.current)));
-    showNotification(payloads.length + ' card rows added to collection', 'success');
-  }, [mergeCardsIntoCollection, showNotification]);
+  const handleAddCardsToExport = useCallback(payloads => {
+    if (!payloads.length) return;
+    const entries = payloads.map(payload => createCardEntry(payload, batchDefaultsRef.current));
+    return changeCards(prev => ({ ...prev, scannedCards: mergeCardEntries(prev.scannedCards, entries) }),
+      () => showNotification(entries.length + ' card rows added to collection', 'success'), 'addition');
+  }, [changeCards, showNotification]);
+  const handleAddCardToExport = useCallback(payload => handleAddCardsToExport([payload]), [handleAddCardsToExport]);
 
   // ─── CSV Export ────────────────────────────────────────────
-  const handleExport = useCallback(() => {
-    const { valid, errors } = validateForExport(scannedCards, exportFormat);
+  const handleExport = useCallback((rows = scannedCards) => {
+    const { valid, errors } = validateForExport(rows, exportFormat);
     if (!valid) {
       showNotification(`Error: ${errors[0]}`, 'error');
       return;
     }
 
-    const result = downloadCSV(scannedCards, null, exportFormat);
+    const warning = getExportWarning(rows, exportFormat);
+    if (warning && !window.confirm(warning)) return;
+    const result = downloadCSV(rows, null, exportFormat);
     if (result.success) {
       showNotification(
-        `CSV downloaded: ${result.filename} (${result.format}, ${scannedCards.length} cards)`,
+        `CSV downloaded: ${result.filename} (${result.format}, ${rows.length} rows)`,
         'success'
       );
     }
@@ -1094,6 +1138,7 @@ export default function App() {
           progress={loadProgress}
           stage={loadStage}
           error={initError}
+          onBackup={backupCards}
           onImportCardDatabase={initErrorType === 'hashes' ? handleImportCardDatabase : null}
           appUpdateState={appUpdateState}
           onCheckAppUpdate={isDesktopRuntime() ? handleCheckAppUpdate : null}
@@ -1110,11 +1155,36 @@ export default function App() {
   return (
     <AppShell>
       {cardDatabaseInput}
+      {preferenceError && (
+        <div role="alert" className="shrink-0 p-2 text-sm text-amber-200">
+          Some settings could not be saved. They may reset when you reopen the app.
+          <button className="btn-ghost px-3" onClick={() => {
+            try { persistUserSnapshot(userSnapshotRef.current); setPreferenceError(false); }
+            catch { setPreferenceError(true); }
+          }}>Retry settings</button>
+        </div>
+      )}
+      {saveError ? (
+        <div role="alert" className="shrink-0 p-3 bg-red-950 text-white text-sm">
+          Changes not saved. {String(saveError.message || saveError)} Keep this window open.
+          <button className="btn-ghost px-3" onClick={() => library.retry()}>Retry saving</button>
+          <button className="btn-ghost px-3" onClick={backupCards}>Back up unsaved changes</button>
+        </div>
+      ) : undo && (
+        <button className="btn-ghost shrink-0 py-2 text-sm" onClick={() => {
+          changeCards(prev => prev === undo.next ? undo.previous : prev, () => {
+            if (undo.restorePreferences) applyPreferences(undo.restorePreferences);
+            showNotification('Change undone', 'success');
+          });
+        }}>Undo last {undo.label}</button>
+      )}
       {manualScanReview && <ManualScanReview result={manualScanReview} onClose={() => setManualScanReview(null)} onSelect={(card) => {
-        queuePendingEntry(createCardEntry({ cardData: card, similarity: card.similarity,
+        const accepted = queuePendingEntry(createCardEntry({ cardData: card, similarity: card.similarity,
           confidence: manualScanReview.confidence, manualAdded: true, scanTimestamp: Date.now() }, batchDefaultsRef.current));
-        autoScan.setLastCardId(card.id);
-        setManualScanReview(null);
+        if (accepted) {
+          autoScan.setLastCardId(card.id);
+          setManualScanReview(null);
+        }
       }} />}
 
       {/* Tab content */}
@@ -1177,6 +1247,8 @@ export default function App() {
 
         {activeTab === 'settings' && (
           <SettingsTab
+            onBackup={backupCards}
+            onRestoreBackup={restoreBackup}
             batchDefaults={batchDefaults}
             onUpdateDefaults={setBatchDefaults}
             scanSoundSettings={scanSound.settings}
@@ -1192,6 +1264,7 @@ export default function App() {
             onUpdateExportFormat={setExportFormat}
             onUpdateCardDatabase={handleUpdateCardDatabase}
             onUpdatePriceData={handleImportPriceSnapshot}
+            onClearPriceCache={priceSyncMeta ? handleClearPriceCache : null}
             maintenanceBusy={priceSyncBusy || cardDatabaseBusy || appUpdateBusy}
             appUpdateState={appUpdateState}
             onCheckAppUpdate={handleCheckAppUpdate}
@@ -1200,7 +1273,7 @@ export default function App() {
             cardDatabaseUpdatedAt={cardDatabaseUpdatedAt}
             cardDatabaseSetCoverage={cardDatabaseSetCoverage}
             priceCacheLabel={priceSyncMeta?.requiresRefresh ? 'Refresh prices to apply corrected card matching' : priceSyncMeta
-              ? `${priceSyncMeta.matchedRows}/${priceSyncMeta.totalRows} cards matched · FX ${priceExchangeRateDate}${priceSyncMeta.sourceHint ? ` · ${priceSyncMeta.sourceHint}` : ''}`
+              ? `${pricedCards}/${matcher.cards.length} database cards priced · FX ${priceExchangeRateDate}${priceSyncMeta.sourceHint ? ` · ${priceSyncMeta.sourceHint}` : ''}`
               : `${PRICE_SOURCE_LABEL} not imported yet`}
             priceCacheUpdatedAt={priceSyncMeta?.updatedAt || null}
             priceSourceDate={priceSyncMeta?.sourceNewestDate || null}

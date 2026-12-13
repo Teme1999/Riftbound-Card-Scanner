@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { measureImageQuality, BestFrameBuffer, frameDifference, isReliableScanResult, getScanGuidance, isScanFrameCancelled } from '../src/lib/scanQuality.js';
 import { getScanGuide, getVideoScanRegion, selectGuideDetection, mapDetectionBox, getDetectorLetterbox } from '../src/lib/scanGeometry.js';
 import { openCameraStream, applyCameraAutoModes, supportsTorch, normalizeCameraProfile } from '../src/lib/cameraControls.js';
-import { createRuntime, componentProps } from './helpers/runtime.mjs';
+import { createRuntime, componentProps, button } from './helpers/runtime.mjs';
 
 function pixels(fn, width = 64, height = 88) {
   const data = new Uint8ClampedArray(width * height * 4);
@@ -61,12 +61,67 @@ const buffered = (capturedAt, score, fingerprint = [0, 255, 0, 255], layoutKey =
   canvas: {}, capturedAt, layoutKey, quality: { score, fingerprint },
 });
 
+test('a camera pause or a clock rollback invalidates even a visually identical buffered card', () => {
+  const buffer = new BestFrameBuffer();
+  const original = buffered(0, .9);
+  buffer.add(original);
+  for (const time of [500, 1000, 2500]) buffer.add(buffered(time, .9));
+  assert.equal(isScanFrameCancelled(original.canvas), false);
+  const afterPause = buffered(4001, .9);
+  buffer.add(afterPause);
+  assert.equal(isScanFrameCancelled(original.canvas), true);
+  assert.equal(isScanFrameCancelled(afterPause.canvas), false);
+  buffer.add(buffered(3999, .9));
+  assert.equal(isScanFrameCancelled(afterPause.canvas), true);
+});
+
 test('frame selection picks the best recent image and expires old images', () => {
   const buffer = new BestFrameBuffer();
   const sharp = buffered(0, 0.9), blurred = buffered(100, 0.3);
   buffer.add(sharp); buffer.add(blurred);
   assert.equal(buffer.best(150), sharp);
   assert.equal(buffer.best(451), null);
+});
+
+test('a late verified rune can pair with a recent buffered capture inside the original one-second interval', () => {
+  const buffer = new BestFrameBuffer();
+  const add = (frameId, time, score) => {
+    const frame = { ...buffered(time, score), frameId };
+    frame.quality.acceptable = true;
+    buffer.add(frame);
+    return frame;
+  };
+  add(1, 200, .7);
+  const rune = { motionContext: buffer.motionContext, motionEpoch: buffer.motionContext.epoch, capturedAt: 200 };
+  const paired = add(2, 1200, .6), latest = add(3, 1300, .9);
+  assert.equal(buffer.best(1350, 1), latest);
+  assert.equal(buffer.best(1350, 1, rune), paired);
+  assert.equal(buffer.best(1350, 2, rune), latest);
+  assert.equal(buffer.best(1551, 1, rune), latest);
+  assert.equal(buffer.best(1350, 1, { ...rune, motionEpoch: 0 }), latest);
+  assert.equal(buffer.best(1350, 1, { ...rune, motionContext: {} }), latest);
+  paired.moving = true;
+  assert.equal(buffer.best(1350, 1, rune), latest);
+  paired.moving = false;
+  paired.quality.acceptable = false;
+  assert.equal(buffer.best(1350, 1, rune), latest);
+});
+
+test('the verified rune follow-up prefers a similar usable exposure over a moving highlight', () => {
+  const buffer = new BestFrameBuffer();
+  const pattern = Array.from({length: 64}, (_, i) => i % 2 ? 80 : 160);
+  const old = { ...buffered(200, .88, pattern), frameId: 2 };
+  const bright = { ...buffered(300, .93, pattern.map((v, i) => i % 2 ? v : v + 10)), frameId: 3 };
+  old.quality.acceptable = bright.quality.acceptable = true;
+  buffer.add(old);
+  buffer.add(bright);
+  const rune = { motionContext: buffer.motionContext, motionEpoch: buffer.motionContext.epoch,
+    capturedAt: 100, runeFingerprint: pattern };
+  assert.equal(buffer.best(320, 1, rune), old);
+  assert.equal(buffer.best(320, 1), bright);
+  assert.equal(buffer.best(320, 2, rune), bright);
+  old.quality.acceptable = false;
+  assert.equal(buffer.best(320, 1, rune), bright);
 });
 
 test('card movement or a layout change invalidates older in-flight images', () => {
@@ -246,6 +301,47 @@ test('a frozen webcam cannot manufacture fresh observations after its buffer exp
   assert.equal(camera.captureFrame(), null);
 });
 
+test('photo cancellation prevents a local retry but a terminal detector failure still reaches the camera', async () => {
+  for (const cancelled of [false, true]) {
+    let checkCurrent, fail;
+    const detector = {
+      state: 'ready',
+      initialize: async () => {},
+      detect: (_, { isCurrent }) => new Promise((resolve, reject) => {
+        checkCurrent = isCurrent;
+        fail = reject;
+      }),
+    };
+    const runtime = createRuntime({
+      globals: {
+        document: canvasDocument(),
+        Image: class { naturalWidth = 80; naturalHeight = 120; set src(_) { this.onload(); } },
+        URL: class extends URL { static createObjectURL() { return 'blob:photo'; } static revokeObjectURL() {} },
+        console: { ...console, error() {} },
+      },
+      mocks: { 'src/lib/yoloDetector.js': { getDetector: () => detector,
+        DetectorState: { UNLOADED: 'unloaded', LOADING: 'loading', READY: 'ready', ERROR: 'error' } } },
+    });
+    const camera = runtime.mount(runtime.load('src/hooks/useCardDetection.js').useCardDetection);
+    await camera.render().initDetector();
+    const detection = camera.render();
+    const view = runtime.mount(runtime.load('src/components/scan/ScanTab.jsx').default, ['upload']);
+    const messages = [];
+    const render = () => view.render({ detection, pendingCards: [], scanSetOptions: [],
+      showNotification: message => messages.push(message) });
+    componentProps(render(), 'ImageDropZone').onImageSelected({ name: 'photo.png' });
+    assert.equal(checkCurrent(), true);
+    if (cancelled) button(render(), 'New').onClick();
+    assert.equal(checkCurrent(), !cancelled);
+    detector.state = 'error';
+    fail(new Error('Local detector recovery failed'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(camera.render().detectorState, 'error');
+    assert.equal(camera.render().detectorMode, 'error');
+    assert.deepEqual(messages, cancelled ? [] : ['Error during detection']);
+  }
+});
+
 async function detectionFixture(sample = textured()) {
   let matcherCalls = 0, detectionCalls = 0;
   const crop = { width: 300, height: 420 };
@@ -336,4 +432,12 @@ test('capture profiles are kept separately for each selected camera', () => {
   assert.equal(settings.cameraProfile, 'low-light');
   settings.onUpdateCameraDeviceId('cameraA');
   assert.equal(componentProps(app.render(), 'SettingsTab').cameraProfile, 'balanced');
+});
+
+test('a scored frame cannot be reused when a newer frame is required', () => {
+  const buffer = new BestFrameBuffer();
+  buffer.frames = [1, 2].map(frameId => ({ frameId, capturedAt: 10, quality: { score: 1 / frameId } }));
+  assert.equal(buffer.best(20).frameId, 1);
+  assert.equal(buffer.best(20, 1).frameId, 2);
+  assert.equal(buffer.best(20, 2), null);
 });

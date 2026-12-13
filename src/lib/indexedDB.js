@@ -17,15 +17,13 @@ const STORES = {
   PRICE_SYNC_META: 'price_sync_meta', // Latest price import metadata
 };
 
-let dbInstance = null;
+let connection = null;
 
 function openDB() {
-  return new Promise((resolve, reject) => {
-    if (dbInstance) {
-      resolve(dbInstance);
-      return;
-    }
-
+  // The matcher, price rows and price metadata can all start reading on mount.
+  // Cache the pending open as well as the resolved connection.
+  if (connection) return connection;
+  const opening = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
     request.onupgradeneeded = (event) => {
@@ -74,39 +72,39 @@ function openDB() {
     };
 
     request.onsuccess = (event) => {
-      dbInstance = event.target.result;
-      resolve(dbInstance);
+      const db = event.target.result;
+      db.onversionchange = () => {
+        db.close();
+        forget();
+      };
+      db.onclose = forget;
+      resolve(db);
     };
 
     request.onerror = (event) => {
       reject(new Error(`IndexedDB error: ${event.target.error?.message}`));
     };
   });
-}
-
-function cloneMatcherDatabase(database) {
-  return {
-    ...database,
-    cards: (database?.cards || []).map((card) => ({
-      ...card,
-      f: card.f instanceof Float32Array ? card.f : new Float32Array(card.f),
-    })),
-  };
+  function forget() {
+    if (connection === opening) connection = null;
+  }
+  connection = opening;
+  opening.catch(forget);
+  return opening;
 }
 
 // ─── Matcher Database Import ──────────────────────────────────────────────
 
 /**
- * Save a full matcher database payload locally.
- * The payload is the parsed card-hashes.json structure.
+ * The matcher supplies validated metadata and Float32Array vectors.
+ * IndexedDB clones these on write and read, including the typed arrays.
  */
 export async function saveMatcherDatabase(database) {
-  const normalized = cloneMatcherDatabase(database);
   const db = await openDB();
   const snapshot = {
     id: 'card-hashes',
     updatedAt: new Date().toISOString(),
-    database: normalized,
+    database,
   };
 
   return new Promise((resolve, reject) => {
@@ -115,6 +113,7 @@ export async function saveMatcherDatabase(database) {
     store.put(snapshot);
     tx.oncomplete = () => resolve(snapshot);
     tx.onerror = (e) => reject(e.target.error);
+    tx.onabort = () => reject(tx.error || new Error('Card database save aborted.'));
   });
 }
 
@@ -127,21 +126,33 @@ export async function loadMatcherDatabase() {
     const tx = db.transaction(STORES.MATCHER_DB, 'readonly');
     const store = tx.objectStore(STORES.MATCHER_DB);
     const request = store.get('card-hashes');
-    request.onsuccess = () => {
-      const result = request.result;
-      resolve(result?.database
-        ? {
-            id: result.id || 'card-hashes',
-            updatedAt: result.updatedAt || null,
-            database: cloneMatcherDatabase(result.database),
-          }
-        : null);
-    };
+    // Validate in CardMatcher after this promise resolves. A malformed record
+    // must not throw from the event handler and leave startup pending.
+    request.onsuccess = () => resolve(request.result || null);
     request.onerror = (e) => reject(e.target.error);
+    tx.onabort = () => reject(tx.error || new Error('Card database read aborted.'));
   });
 }
 
 // ─── Price Cache Operations ──────────────────────────────────────────────
+
+export async function clearPriceCache() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STORES.PRICES, STORES.PRICE_SYNC_META], 'readwrite');
+    let failure;
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(failure || tx.error || new Error('Price cache clear aborted.'));
+    try {
+      tx.objectStore(STORES.PRICES).clear();
+      tx.objectStore(STORES.PRICE_SYNC_META).clear();
+    } catch (error) {
+      // Even a synchronous failure queuing the second request must roll back the first.
+      failure = error;
+      tx.abort();
+    }
+  });
+}
 
 export async function replacePriceSnapshot(records, metadata = {}) {
   const db = await openDB();

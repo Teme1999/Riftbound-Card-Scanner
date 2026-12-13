@@ -225,6 +225,14 @@ def _get_card_text(obj) -> str:
     return str(obj) if obj else ""
 
 
+def checked_card_id(value: str) -> str:
+    """Only allow card IDs that fit a single Windows filename and the backup schema."""
+    if (not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,159}", value)
+            or re.fullmatch(r"(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", value.split(".")[0], re.IGNORECASE)):
+        raise ValueError("Invalid card ID in gallery or local database.")
+    return value
+
+
 def normalize_card(raw: dict) -> dict:
     """
     Normalizes a card to a flat format suitable for SQLite storage.
@@ -267,7 +275,7 @@ def normalize_card(raw: dict) -> dict:
     # Text
     text = _get_card_text(raw.get("text", {}))
 
-    card_id = raw.get("id", "")
+    card_id = checked_card_id(raw.get("id"))
     return {
         "id": card_id,
         "name": raw.get("name", ""),
@@ -356,7 +364,7 @@ def _download_single_image(card: dict) -> tuple[str, bool]:
     Returns:
         A tuple of (card_id, success).
     """
-    card_id = card["id"]
+    card_id = checked_card_id(card["id"])
     url = card["image_url"]
 
     if not url:
@@ -394,7 +402,7 @@ def download_images(cards: list[dict], refresh_ids=()) -> list[str]:
     refresh_ids = set(refresh_ids)
     cards_to_download = []
     for card in {c["id"]: c for c in cards}.values():
-        path = os.path.join(CARDS_DIR, f'{card["id"]}.webp')
+        path = os.path.join(CARDS_DIR, checked_card_id(card["id"]) + ".webp")
         if card["id"] in refresh_ids or not os.path.isfile(path) or cv2.imread(path) is None:
             cards_to_download.append(card)
     failed = []
@@ -498,7 +506,7 @@ def generate_card_hashes() -> None:
     skipped = 0
 
     for row in tqdm(rows, desc="Generating hashes"):
-        img_path = os.path.join(BASE_DIR, row["image_path"])
+        img_path = os.path.join(CARDS_DIR, checked_card_id(row["id"]) + ".webp")
         if not os.path.exists(img_path):
             skipped += 1
             continue
@@ -578,6 +586,8 @@ def main():
 
     # Normalize cards
     cards = [normalize_card(c) for c in raw_cards]
+    if len({c["id"].lower() for c in cards}) != len(cards):
+        raise ValueError("Duplicate gallery IDs would share the same Windows image file.")
 
     # Save to SQLite
     conn = init_db(DB_PATH)

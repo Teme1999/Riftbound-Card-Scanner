@@ -23,6 +23,7 @@ export default function SettingsTab({
   onUpdateExportFormat,
   onUpdateCardDatabase,
   onUpdatePriceData,
+  onClearPriceCache,
   maintenanceBusy = false,
   appUpdateState = null,
   onCheckAppUpdate,
@@ -33,6 +34,8 @@ export default function SettingsTab({
   priceCacheLabel = 'No cached price data yet',
   priceCacheUpdatedAt = null,
   priceSourceDate = null,
+  onBackup,
+  onRestoreBackup,
   storageInfo = null,
   onOpenStorageFolder,
   priceCurrency = 'EUR',
@@ -368,6 +371,11 @@ export default function SettingsTab({
 
           <div className="rounded-xl border border-rift-600/20 bg-rift-900/40 px-3 py-2 text-xs text-rift-400">
             Current cache: <span className="text-rift-200">{priceCacheLabel}</span>
+            {onClearPriceCache && (
+              <button type="button" className="btn-ghost px-3 py-1 text-xs" disabled={maintenanceBusy} onClick={onClearPriceCache}>
+                Clear price cache
+              </button>
+            )}
           </div>
 
           <div className="rounded-xl border border-rift-600/20 bg-rift-950/40 px-3 py-2 text-xs text-rift-400">
@@ -450,13 +458,24 @@ export default function SettingsTab({
 
         <section className="rounded-2xl bg-rift-800/60 border border-rift-600/20 p-5 space-y-4">
           <h2 className="text-sm font-semibold text-rift-100">Stored data</h2>
-          <p className="text-xs text-rift-400">Your data stays in your Windows user profile when the app is updated. Export your collection to keep a separate copy.</p>
+          <p className="text-xs text-rift-400">Save your collection, pending cards and portable settings together. Images and prices stay on this device.</p>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="btn-ghost px-3 py-2 text-xs" onClick={onBackup}>Download JSON backup</button>
+            <label className="btn-ghost px-3 py-2 text-xs cursor-pointer focus-within:ring">
+              Restore JSON backup
+              <input className="sr-only" type="file" accept=".json,application/json" onChange={event => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) onRestoreBackup?.(file);
+              }} />
+            </label>
+          </div>
           {storageInfo ? <>
             <p className="text-xs text-rift-300 break-all">Downloaded card images: {storageInfo.cardsDirectory}</p>
             <button className="btn-ghost px-3 py-2 text-xs" onClick={() => onOpenStorageFolder?.('cards')}>Open card images folder</button>
             <p className="text-xs text-rift-300 break-all">Collection, pending cards, settings, card database and price cache: {storageInfo.profileDirectory}</p>
             <button className="btn-ghost px-3 py-2 text-xs" onClick={() => onOpenStorageFolder?.('profile')}>Open app data folder</button>
-            <p className="text-[10px] text-rift-500">The app manages the files in this profile. Use collection export for a readable copy.</p>
+            <p className="text-[10px] text-rift-500">The app manages the files in this profile. Use a JSON backup to move your collection to another profile.</p>
           </> : <p className="text-xs text-rift-400">Browser data is stored in this browser profile. Folder access is available in the Windows desktop build.</p>}
         </section>
 

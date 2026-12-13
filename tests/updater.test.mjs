@@ -33,7 +33,8 @@ test('collection and overlay/debug changes during download are flushed before th
   let completeDownload, installed = false;
   const runtime = createRuntime({ globals:{__TAURI_INTERNALS__:{}}, mocks:{'@tauri-apps/plugin-process':{relaunch:async () => {}}, '@tauri-apps/plugin-updater':{
     check:async () => ({version:'26.10.2601',download:() => new Promise((resolve) => {completeDownload=resolve;}),install:async () => {
-      const saved = JSON.parse(runtime.values.get('riftbound_pending_cards'));
+      const saved = app.library.current.pendingCards;
+      assert.equal(flushed, true);
       assert.equal(saved[0].quantity,3);
       assert.equal(JSON.parse(runtime.values.get('riftbound_scanner_debug_overlay_enabled')),true);
       assert.equal(JSON.parse(runtime.values.get('riftbound_scanner_overlay_enabled')),false);
@@ -41,6 +42,8 @@ test('collection and overlay/debug changes during download are flushed before th
     }}),
   }} });
   const app = runtime.mount(runtime.load('src/App.jsx').default,[false]);
+  let flushed = false;
+  app.library.flush = async () => { flushed = true; };
   componentProps(app.render(),'BottomTabBar').onTabChange('settings');
   await componentProps(app.render(),'SettingsTab').onCheckAppUpdate();
   const install = componentProps(app.render(),'SettingsTab').onInstallAppUpdate();

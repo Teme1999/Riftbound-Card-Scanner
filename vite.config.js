@@ -29,11 +29,11 @@ export default defineConfig({
         { src: normalizePath(path.resolve(__dirname, 'node_modules/tesseract.js-core/*lstm.wasm*')), dest: 'ocr/core' },
         { src: normalizePath(path.resolve(__dirname, 'node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz')), dest: 'ocr/lang' },
         {
-          src: normalizePath(path.resolve(__dirname, 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded*.wasm')),
+          src: normalizePath(path.resolve(__dirname, 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm')),
           dest: 'ort',
         },
         {
-          src: normalizePath(path.resolve(__dirname, 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded*.mjs')),
+          src: normalizePath(path.resolve(__dirname, 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs')),
           dest: 'ort',
         },
       ],
@@ -44,14 +44,20 @@ export default defineConfig({
   },
   // The workspace also contains generated Tauri/test/browser HTML under target.
   // Dependency discovery must start from the application, not those artifacts.
-  optimizeDeps: { entries: ['index.html'], esbuildOptions: { plugins: [opencvCspOptimizer()] } },
+  optimizeDeps: {
+    entries: ['index.html'],
+    // A worker-only import discovered after the first frame otherwise causes
+    // Vite to reload the entire page during camera startup.
+    include: ['@techstark/opencv-js'],
+    esbuildOptions: { plugins: [opencvCspOptimizer()] },
+  },
   worker: { plugins: () => [opencvCspPlugin()] },
   build: {
     outDir: 'dist',
     assetsInlineLimit: 0,
   },
   server: {
-    host: true,
+    host: 'localhost',
     watch: { ignored: ['**/src-tauri/target/**', '**/.venv/**'] },
   },
 });

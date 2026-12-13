@@ -5,11 +5,13 @@ import { getMatcher, resolveCardImageSource } from '../../lib/cardMatcher.js';
 import { formatPrice, getPriceValue } from '../../lib/priceFormat.js';
 import CardImage from '../CardImage.jsx';
 import { resolveCardData } from '../../lib/cardData.js';
+import { canUseDetection } from '../../lib/scanEntries.js';
 
 export default function CardDetailPanel({
   detection,
   index,
   onAddToScanner,
+  onConfirmDetection,
   isChecked,
   onToggleCheck,
   entry,
@@ -39,7 +41,8 @@ export default function CardDetailPanel({
   const searchInputRef = useRef(null);
 
   const matchResult = detection.matchResult;
-  const hasMatch = matchResult && matchResult.similarity > 0.55;
+  const isPendingCard = quantity != null;
+  const hasMatch = isPendingCard || canUseDetection(detection);
   const top3 = matchResult?.top3 || [];
 
   // The active match is the one selected by the user, or a manually searched card
@@ -47,9 +50,13 @@ export default function CardDetailPanel({
   const selectedMatchIdx = top3.findIndex((match) => match.id === activeMatch?.id);
   const manualCard = selectedMatchIdx < 0 ? activeMatch : null;
   const localQuantity = entry?.quantity ?? 1;
+  const adjustQuantity = delta => onEntryChange(isPendingCard
+    ? { quantityDelta: delta }
+    : { quantity: Math.max(1, localQuantity + delta) });
   const localFoil = Boolean(entry?.foil);
   const localPromo = Boolean(entry?.promo);
-  const similarity = entry?.similarity ?? activeMatch?.similarity ?? 0;
+  const similarity = entry?.similarity ?? activeMatch?.similarity;
+  const showScore = !entry?.manualAdded && Number.isFinite(similarity);
 
   // Convert cropCanvas to data URL
   useEffect(() => {
@@ -67,8 +74,6 @@ export default function CardDetailPanel({
 
   const domainStyle = cardData?.domain ? (DOMAIN_COLORS[cardData.domain] || DOMAIN_COLORS.colorless) : null;
   const rarityStyle = cardData?.rarity ? (RARITY_STYLES[cardData.rarity] || RARITY_STYLES.common) : null;
-  const isPendingCard = quantity != null;
-
   const confidenceColor = similarity >= 0.9 ? 'text-green-400 bg-green-400/10'
     : similarity >= 0.85 ? 'text-yellow-400 bg-yellow-400/10'
     : 'text-red-400 bg-red-400/10';
@@ -78,19 +83,19 @@ export default function CardDetailPanel({
   const handleSelectMatch = (matchIdx) => {
     const match = top3[matchIdx];
     if (!match) return;
-    onEntryChange({ cardData: resolveCardData(match), similarity: match.similarity ?? 1, foil: isFoilOnly(match), promo: false });
+    onEntryChange({ cardData: resolveCardData(match), similarity: match.similarity, manualAdded: true, foil: isFoilOnly(match), promo: false });
   };
 
   const handleSearchSelect = (card) => {
-    onEntryChange({ cardData: resolveCardData(card), similarity: 1, foil: isFoilOnly(card), promo: false });
+    onEntryChange({ cardData: resolveCardData(card), similarity: null, manualAdded: true, foil: isFoilOnly(card), promo: false });
     setSearchOpen(false);
     setSearchQuery('');
   };
 
-  // Compute search results (filter all cards by name)
-  const searchResults = searchOpen && searchQuery.length >= 2
+  const query = searchQuery.trim().toLowerCase();
+  const searchResults = searchOpen && query.length >= 2
     ? getMatcher().cards
-        .filter(c => c.name.toLowerCase().includes(searchQuery.toLowerCase()))
+        .filter(c => [c.name, c.code, c.id].some(value => String(value || '').toLowerCase().includes(query)))
         .slice(0, 8)
     : [];
 
@@ -122,13 +127,11 @@ export default function CardDetailPanel({
       }`}
       style={{ borderColor: borderColorStyle }}
     >
-      {detection.geometryConflict && (
-        <div className="px-3 py-2 text-xs text-amber-200 bg-amber-500/10">Card crops disagree. Check the card identity before adding it.</div>
-      )}
-      {detection.textVerification && (
-        <div className={`px-3 py-2 text-xs ${detection.textVerification.status === 'conflict' ? 'text-amber-200 bg-amber-500/10' : 'text-rift-300 bg-rift-900/40'}`}>
-          Text verification: {detection.textVerification.status}
-          {detection.textVerification.status === 'conflict' && ' — check the card identity before adding it.'}
+      {!hasMatch && (
+        <div className="px-3 py-2 text-xs text-amber-200 bg-amber-500/10">
+          {detection.textVerification?.status === 'conflict' ? 'Text and artwork disagree. ' :
+            detection.geometryConflict ? 'Card crops disagree. ' : 'Uncertain match. '}
+          Check the name and collector number before adding or exporting.
         </div>
       )}
       {/* Collapsed header - always visible, tap anywhere to expand */}
@@ -150,6 +153,8 @@ export default function CardDetailPanel({
         {hasMatch && onToggleCheck && (
           <button
             onClick={(e) => { e.stopPropagation(); onToggleCheck(); }}
+            aria-label={`Select ${activeMatch.name} ${activeMatch.code || activeMatch.id}`}
+            aria-pressed={Boolean(isChecked)}
             className="pl-2 pr-1 py-3 flex-shrink-0"
           >
             {isChecked ? (
@@ -238,15 +243,16 @@ export default function CardDetailPanel({
           )}
 
           {/* Confidence badge */}
-          {activeMatch && (
-            <span className={`text-xs font-bold px-2 py-0.5 rounded-lg flex-shrink-0 ${confidenceColor}`}>
-              {activeMatch.sim}%
+          {activeMatch && (showScore || entry?.manualAdded) && (
+            <span className={`text-xs font-bold px-2 py-0.5 rounded-lg flex-shrink-0 ${showScore ? confidenceColor : 'text-rift-200'}`}>
+              {showScore ? `${(similarity * 100).toFixed(1)}%` : 'Manual'}
             </span>
           )}
 
-          <ChevronDown className={`w-4 h-4 text-rift-400 transition-transform flex-shrink-0 ${
-            isExpanded ? 'rotate-180' : ''
-          }`} />
+          <button type="button" aria-label={`Details for ${activeMatch?.name || 'detection'}`} aria-expanded={isExpanded}
+            onClick={(event) => { event.stopPropagation(); setIsExpanded(!isExpanded); }}>
+            <ChevronDown className={`w-4 h-4 text-rift-300 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+          </button>
         </div>
       </div>
 
@@ -378,8 +384,8 @@ export default function CardDetailPanel({
                 </p>
               )}
 
-              {isPendingCard ? (
-                <div className="grid grid-cols-2 gap-2">
+              <div className={isPendingCard ? 'grid grid-cols-2 gap-2' : ''}>
+                {isPendingCard && (
                   <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/20 px-3 py-2">
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-[9px] uppercase tracking-wider text-emerald-200/80">TCGPlayer estimate</span>
@@ -389,10 +395,11 @@ export default function CardDetailPanel({
                       <p className="text-[9px] text-emerald-200/60 mt-1">Updated {priceRecord.updatedAt}</p>
                     )}
                   </div>
-
+                )}
+                {showScore && (
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <span className="text-[10px] text-rift-400 uppercase tracking-wider">Confidence</span>
+                      <span className="text-[10px] text-rift-400 uppercase tracking-wider">Artwork match</span>
                       <span className={`text-xs font-bold ${
                         similarity >= 0.9 ? 'text-green-400' :
                         similarity >= 0.85 ? 'text-yellow-400' : 'text-red-400'
@@ -411,30 +418,8 @@ export default function CardDetailPanel({
                       />
                     </div>
                   </div>
-                </div>
-              ) : (
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="text-[10px] text-rift-400 uppercase tracking-wider">Confidence</span>
-                    <span className={`text-xs font-bold ${
-                      similarity >= 0.9 ? 'text-green-400' :
-                      similarity >= 0.85 ? 'text-yellow-400' : 'text-red-400'
-                    }`}>
-                      {(similarity * 100).toFixed(1)}%
-                    </span>
-                  </div>
-                  <div className="h-1.5 rounded-full bg-rift-700 overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-all duration-500 ${
-                        similarity >= 0.9 ? 'bg-gradient-to-r from-green-500 to-green-400' :
-                        similarity >= 0.85 ? 'bg-gradient-to-r from-yellow-500 to-yellow-400' :
-                        'bg-gradient-to-r from-red-500 to-red-400'
-                      }`}
-                      style={{ width: `${similarity * 100}%` }}
-                    />
-                  </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           )}
 
@@ -485,7 +470,7 @@ export default function CardDetailPanel({
                           <span className={`text-xs truncate ${isActive ? 'text-gold-300 font-semibold' : 'text-rift-200'}`}>
                             {match.name}
                           </span>
-                          <span className="text-[10px] text-rift-500">[{match.set}]</span>
+                          <span className="text-[10px] text-rift-300">{match.code || match.id}</span>
                         </div>
                         <div className="h-1 rounded-full bg-rift-700 overflow-hidden mt-0.5">
                           <div
@@ -541,7 +526,8 @@ export default function CardDetailPanel({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search card name..."
+                    aria-label="Search by name, code or ID"
+                    placeholder="Search by name, code or ID..."
                     className="w-full h-8 pl-8 pr-3 text-xs bg-rift-700 border border-rift-600/40 rounded-lg text-rift-100 placeholder-rift-400 focus:outline-none focus:border-gold-500/60"
                   />
                 </div>
@@ -564,7 +550,7 @@ export default function CardDetailPanel({
                       >
                         <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ backgroundColor: ds.hex }} />
                         <span className="text-xs text-rift-100 truncate flex-1">{card.name}</span>
-                        <span className="text-[10px] text-rift-400 flex-shrink-0">[{card.set}]</span>
+                        <span className="text-[10px] text-rift-300 flex-shrink-0">{card.code || card.id}</span>
                       </button>
                     );
                   })}
@@ -586,7 +572,8 @@ export default function CardDetailPanel({
               <div className="flex items-center gap-1">
                 <span className="text-[10px] text-rift-400 uppercase tracking-wider mr-1">Qty</span>
                 <button
-                  onClick={() => onEntryChange({ quantity: Math.max(1, localQuantity - 1) })}
+                  onClick={() => adjustQuantity(-1)}
+                  aria-label="Decrease quantity"
                   className="w-7 h-7 rounded-lg bg-rift-700 border border-rift-600/40 flex items-center justify-center text-rift-300 hover:bg-rift-600 transition-colors"
                 >
                   <Minus className="w-3 h-3" />
@@ -594,15 +581,17 @@ export default function CardDetailPanel({
                 <input
                   type="text"
                   inputMode="numeric"
+                  aria-label="Quantity"
                   value={localQuantity}
                   onChange={(e) => {
-                    const v = parseInt(e.target.value);
-                    if (!isNaN(v)) onEntryChange({ quantity: Math.min(99, Math.max(1, v)) });
+                    const v = Number(e.target.value);
+                    if (Number.isSafeInteger(v) && v > 0) onEntryChange({ quantity: v });
                   }}
                   className="w-10 h-7 text-center text-xs font-mono bg-rift-700 border border-rift-600/40 rounded-lg text-rift-100 focus:outline-none focus:border-gold-500/60"
                 />
                 <button
-                  onClick={() => onEntryChange({ quantity: Math.min(99, localQuantity + 1) })}
+                  aria-label="Increase quantity"
+                  onClick={() => adjustQuantity(1)}
                   className="w-7 h-7 rounded-lg bg-rift-700 border border-rift-600/40 flex items-center justify-center text-rift-300 hover:bg-rift-600 transition-colors"
                 >
                   <Plus className="w-3 h-3" />
@@ -662,11 +651,13 @@ export default function CardDetailPanel({
               )}
               <div className="flex gap-2">
                 <button
-                  onClick={() => onAddToScanner({ ...entry, cardData, quantity: localQuantity, foil: localFoil || foilOnly, promo: localPromo })}
+                  onClick={() => hasMatch
+                    ? onAddToScanner({ ...entry, cardData, quantity: localQuantity, foil: localFoil || foilOnly, promo: localPromo })
+                    : onConfirmDetection?.()}
                   className="flex-1 py-2.5 rounded-xl text-sm font-medium flex items-center justify-center gap-2 transition-all btn-primary"
                 >
                   <Plus className="w-4 h-4" />
-                  Add to collection
+                  {hasMatch ? 'Add to collection' : 'Confirm card'}
                 </button>
                 {onRemove && (
                   <button
@@ -680,14 +671,6 @@ export default function CardDetailPanel({
             </div>
           )}
 
-          {/* No match message */}
-          {!hasMatch && (
-            <div className="text-center py-2">
-              <p className="text-xs text-rift-400">
-                No reliable match found for this detection.
-              </p>
-            </div>
-          )}
         </div>
       )}
     </div>

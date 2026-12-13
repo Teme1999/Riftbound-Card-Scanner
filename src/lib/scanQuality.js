@@ -1,6 +1,8 @@
+import { MAX_GEOMETRY_GAP_MS } from './cardVisualProof.js';
 import { assessScanAcceptance } from './scanAcceptance.js';
 
 export const MIN_SIMILARITY_GAP = 0.05;
+export const MAX_CAMERA_GAP_MS = 1500;
 export const QUALITY_MESSAGES = {
   'reading-text': 'Reading the card name and number. Hold it steady.',
   'detector-unconfirmed': 'Keep the whole card visible and hold it steady.',
@@ -90,22 +92,47 @@ export class BestFrameBuffer {
   constructor() { this.motionContext={epoch:0};this.clear(); }
   clear() {
     this.motionContext.epoch++;
+    // Signal OCR even when its original frame has left the short buffer.
+    // Evicting a frame normally must not interrupt a still-visible card.
+    this.motionController?.abort();
+    this.motionController = new AbortController();
+    this.motionContext.signal = this.motionController.signal;
     for (const frame of this.frames || []) if (frame.canvas) frame.canvas.scanCancelled = true;
     this.frames = [];
     this.lastVideoTime = null;
   }
   add(frame) {
     const previous = this.frames.at(-1);
+    // Measure interruption where frames enter the buffer. Inference and OCR
+    // may still be busy with an older frame while the camera is streaming.
+    const gap = frame.capturedAt - previous?.capturedAt;
     const moving = previous && frameDifference(previous.quality.fingerprint, frame.quality.fingerprint) > 0.1;
-    if (moving || (previous && previous.layoutKey !== frame.layoutKey)) this.clear();
+    if (moving || gap > MAX_CAMERA_GAP_MS || gap < 0 || (previous && previous.layoutKey !== frame.layoutKey)) this.clear();
     frame.moving = Boolean(moving);
     if(frame.canvas){frame.canvas.scanMotionEpoch=this.motionContext.epoch;frame.canvas.scanMotionContext=this.motionContext;}
     this.frames.push(frame);
     this.frames = this.frames.filter((item) => frame.capturedAt - item.capturedAt <= 350).slice(-3);
   }
-  best(now) {
-    const recent = this.frames.filter((frame) => now - frame.capturedAt <= 350);
-    return recent.reduce((best, frame) => {
+  best(now, afterFrameId, verifiedRune) {
+    const recent = this.frames.filter((frame) => now - frame.capturedAt <= 350 &&
+      (afterFrameId == null || frame.frameId > afterFrameId));
+    // A cold artwork comparison can take longer than the interval allowed
+    // between two captures. Prefer an actual buffered frame still in that
+    // interval over a later one which can only restart the vote.
+    const paired = verifiedRune?.motionContext === this.motionContext && verifiedRune.motionEpoch === this.motionContext.epoch
+      ? recent.filter(frame => !frame.moving && frame.quality.acceptable && frame.capturedAt > verifiedRune.capturedAt &&
+          frame.capturedAt - verifiedRune.capturedAt <= MAX_GEOMETRY_GAP_MS)
+      : [];
+    // A foil highlight can move while the guide remains stationary. Prefer
+    // the closest of the last three usable views for the one box follow-up.
+    // It still has to pass full verification on its own pixels.
+    if (paired.length > 1 && verifiedRune.runeFingerprint?.length === 64) {
+      const difference = frame => frame.quality.fingerprint?.length === 64
+        ? frameDifference(verifiedRune.runeFingerprint, frame.quality.fingerprint) : Infinity;
+      const similar = paired.filter(frame => difference(frame) < .025);
+      if (similar.length) return similar.reduce((best, frame) => difference(frame) <= difference(best) ? frame : best);
+    }
+    return (paired.length ? paired : recent).reduce((best, frame) => {
       const score = (item) => item.quality.score - (item.moving ? 0.2 : 0) - (now - item.capturedAt) / 350 * 0.04;
       return !best || score(frame) >= score(best) ? frame : best;
     }, null);
@@ -114,6 +141,18 @@ export class BestFrameBuffer {
 
 export function isScanFrameCancelled(frame) {
   return Boolean(frame?.scanCancelled || (frame?.scanMotionContext && frame.scanMotionEpoch !== frame.scanMotionContext.epoch));
+}
+
+// Compare to the last actual match, never a skipped sample. Even an almost
+// identical new printing gets a full refresh after at most 350 ms.
+export function isUnchangedLockedFrame(previous, frame, now) {
+  const fingerprint = frame?.scanQuality?.fingerprint;
+  return Boolean(previous?.motionContext && frame?.scanMotionContext === previous.motionContext &&
+    previous.motionEpoch === frame.scanMotionEpoch && !isScanFrameCancelled(frame) && !frame.scanMoving &&
+    now >= previous.completedAt && now - previous.completedAt < 350 &&
+    frame.capturedAt > previous.capturedAt && frame.capturedAt <= now &&
+    fingerprint?.length === 64 && previous.fingerprint?.length === 64 &&
+    frameDifference(previous.fingerprint, fingerprint) < .025);
 }
 
 export function isReliableScanResult(result, minSimilarity = 0.68) {
